@@ -1138,7 +1138,7 @@ impl Guard {
         }
     }
 }
-pub fn launch(app: tauri::AppHandle) -> Bridge {
+pub fn launch(app: tauri::AppHandle, inbox: std::path::PathBuf) -> Bridge {
     let (tx, rx) = channel();
     let view = Arc::new(Mutex::new(Value::Null));
     let bridge = Bridge {
@@ -1152,19 +1152,27 @@ pub fn launch(app: tauri::AppHandle) -> Bridge {
             g.blocked = true;
         }
         let mut last = 0;
+        let mut last_upgrade = None;
         loop {
-            if now() != last {
-                last = now();
-                if win::root().join("show").exists() {
-                    let _ = std::fs::remove_file(win::root().join("show"));
-                    crate::show(&app);
-                }
-                if let Err(e) = g.tick() {
-                    g.fail(e)
-                }
-                g.publish();
-            }
-            match rx.recv_timeout(Duration::from_millis(300)) {
+            let t = now();
+            let message =
+                if t != last && crate::startup::upgrade_requested(&inbox, &mut last_upgrade) {
+                    Ok(Msg::Exit)
+                } else {
+                    if t != last {
+                        last = t;
+                        if win::root().join("show").exists() {
+                            let _ = std::fs::remove_file(win::root().join("show"));
+                            crate::show(&app);
+                        }
+                        if let Err(e) = g.tick() {
+                            g.fail(e)
+                        }
+                        g.publish();
+                    }
+                    rx.recv_timeout(Duration::from_millis(300))
+                };
+            match message {
                 Ok(Msg::Exit) | Err(RecvTimeoutError::Disconnected) => {
                     if let Err(e) = g.stop() {
                         g.fail(e);

@@ -1,6 +1,6 @@
 {
   "productName": "Codex Network Guardian",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "local.codex-network-guardian.desktop",
   "build": { "frontendDist": "ui" },
   "app": {

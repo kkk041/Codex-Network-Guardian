@@ -22,16 +22,19 @@ pub fn verge_core() -> Option<PathBuf> {
             (exe.is_absolute() && exe.is_file()).then_some(exe)
         })
 }
-pub fn instance() -> std::io::Result<fs::File> {
-    fs::create_dir_all(root())?;
+pub fn instance(dir: &std::path::Path) -> std::io::Result<Option<fs::File>> {
+    fs::create_dir_all(dir)?;
     let f = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root().join("instance.lock"))?;
-    f.try_lock()?;
-    Ok(f)
+        .open(dir.join("instance.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 pub fn crypt(data: &[u8], encrypt: bool) -> R<Vec<u8>> {
     unsafe {
@@ -288,7 +291,7 @@ pub fn watch(pid: u32) {
             }
             CloseHandle(h);
         }
-        if let Ok(_guard) = instance() {
+        if let Ok(Some(_guard)) = instance(&root()) {
             let _ = restore();
         }
     }

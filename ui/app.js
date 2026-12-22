@@ -572,7 +572,7 @@ function settings() {
     ${line("登录 Windows 时启动", "启动后显示在任务栏托盘", toggle("startup", "登录 Windows 时启动", s.startup))}
     ${line("浮窗置顶", topmost ? "始终显示在其他窗口上方" : "允许其他窗口盖住浮窗", toggle("top", "浮窗置顶", topmost))}
     ${line("代理组件 · Mihomo", s.running ? "正在运行" : s.core ? "已找到" : "没找到，请完整解压便携包", icons[s.core ? "circle-check" : "circle-alert"])}
-    ${line("使用说明", "Codex Network Guardian · v0.3.0", btn("guide", "circle-question-mark", "使用说明"))}</div>`;
+    ${line("使用说明", "Codex Network Guardian · v0.3.1", btn("guide", "circle-question-mark", "使用说明"))}</div>`;
 }
 function rules() {
   const list = s.routing.rules;

@@ -3,6 +3,7 @@ mod core;
 mod floating;
 mod guard;
 mod routing;
+mod startup;
 mod sub;
 mod win;
 use guard::{Bridge, Msg};
@@ -71,12 +72,12 @@ fn main() {
         }
         return;
     }
-    let Ok(_lock) = win::instance() else {
-        let _ = win::save("show", b"1");
+    let silent = args.iter().any(|x| x == "--tray");
+    let Some(instance) = startup::enter(silent) else {
         return;
     };
-    let silent = args.iter().any(|x| x == "--tray");
-    tauri::Builder::default()
+    let inbox = instance.inbox.clone();
+    let result = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             status,
             action,
@@ -95,7 +96,10 @@ fn main() {
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("Codex Network Guardian")
+                .tooltip(concat!(
+                    "Codex Network Guardian v",
+                    env!("CARGO_PKG_VERSION")
+                ))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -134,7 +138,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            app.manage(guard::launch(app.handle().clone()));
+            app.manage(guard::launch(app.handle().clone(), inbox));
             if !silent {
                 show(app.handle())
             }
@@ -149,6 +153,10 @@ fn main() {
                 let _ = w.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("桌面环境初始化失败");
+        .run(tauri::generate_context!());
+    if let Err(e) = result {
+        startup::error(&format!(
+            "没能打开 Guardian 浮窗。请检查 WebView2 是否已安装，并确认便携包已完整解压。\n\n{e}"
+        ));
+    }
 }
