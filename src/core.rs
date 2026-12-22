@@ -1,0 +1,345 @@
+use crate::{sub::R, win};
+use reqwest::blocking::Client;
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    net::{TcpListener, TcpStream},
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+use windows_sys::Win32::{Foundation::*, System::JobObjects::*};
+
+pub fn path() -> Option<PathBuf> {
+    let local = std::env::current_exe().ok()?.with_file_name("mihomo.exe");
+    let configured = std::env::var_os("CNG_MIHOMO_PATH").map(PathBuf::from);
+    std::iter::once(local)
+        .chain(configured.filter(|p| p.is_absolute()))
+        .find(|p| p.is_file())
+        .or_else(win::verge_core)
+}
+fn free() -> R<TcpListener> {
+    TcpListener::bind("127.0.0.1:0").map_err(|_| "无法分配控制端口".into())
+}
+#[derive(Clone)]
+pub struct Api {
+    client: Client,
+    base: String,
+    key: String,
+    probe_addr: String,
+}
+impl Api {
+    fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
+        self.client
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(&self.key)
+    }
+    pub fn select(&self, id: &str) -> R<()> {
+        let ok = self
+            .client
+            .put(format!("{}/proxies/Guard", self.base))
+            .bearer_auth(&self.key)
+            .json(&json!({"name":id}))
+            .send()
+            .is_ok_and(|v| v.status().is_success());
+        if ok && self.selected().as_deref() == Some(id) {
+            Ok(())
+        } else {
+            Err("内核未确认线路切换".into())
+        }
+    }
+    pub fn selected(&self) -> Option<String> {
+        Some(
+            self.get("/proxies/Guard")
+                .send()
+                .ok()?
+                .json::<Value>()
+                .ok()?["now"]
+                .as_str()?
+                .into(),
+        )
+    }
+    pub fn connections(&self) -> Option<usize> {
+        let v = self
+            .get("/connections")
+            .timeout(Duration::from_millis(900))
+            .send()
+            .ok()?
+            .json::<Value>()
+            .ok()?;
+        Some(
+            v["connections"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|c| {
+                            c["chains"]
+                                .as_array()
+                                .is_some_and(|chain| chain.iter().any(|x| x == "Guard"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0),
+        )
+    }
+    fn delay(&self, id: &str, url: &str, expected: &str) -> Option<u64> {
+        let proxy = reqwest::Proxy::all(&self.probe_addr)
+            .ok()?
+            .basic_auth(id, &self.key);
+        let client = Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .ok()?;
+        let start = std::time::Instant::now();
+        let resp = client.get(url).send().ok()?;
+        (resp.status().as_str() == expected).then(|| (start.elapsed().as_millis() as u64).max(1))
+    }
+    pub fn probe(&self, id: &str) -> (bool, Option<u64>) {
+        let ms = self.delay(id, "https://chatgpt.com/robots.txt", "200");
+        (
+            ms.is_some()
+                || self
+                    .delay(id, "https://www.gstatic.com/generate_204", "204")
+                    .is_some(),
+            ms,
+        )
+    }
+}
+pub struct Kernel {
+    child: Child,
+    job: usize,
+    pub api: Api,
+}
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        unsafe {
+            CloseHandle(self.job as _);
+        }
+    }
+}
+pub fn config(nodes: Vec<Value>, up: Option<u16>, process: &str) -> Value {
+    let mut proxies = nodes;
+    let mut choices: Vec<Value> = proxies.iter().map(|n| n["name"].clone()).collect();
+    let fallback = if let Some(port) = up {
+        proxies.push(json!({"type":"http","name":"Before","server":"127.0.0.1","port":port}));
+        "Before"
+    } else {
+        "DIRECT"
+    };
+    choices.insert(0, json!(fallback));
+    json!({"bind-address":"127.0.0.1","allow-lan":false,"mode":"rule","log-level":"silent","find-process-mode":"always","ipv6":true,
+ "profile":{"store-selected":false},"proxies":proxies,
+ "proxy-groups":[{"name":"Guard","type":"select","proxies":choices}],
+ "rules":[format!("PROCESS-NAME,{process},Guard"),format!("MATCH,{fallback}")]})
+}
+impl Kernel {
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub fn start(mut cfg: Value, addr: &str, dir: PathBuf) -> R<Self> {
+        let exe = path().ok_or("未找到 Mihomo，请将可信的 mihomo.exe 放在守护程序旁")?;
+        let port = TcpListener::bind(addr).map_err(|_| "代理端口已占用，请检查 17897")?;
+        let control = free()?;
+        let probe = free()?;
+        let api = Api {
+            base: format!("http://{}", control.local_addr().unwrap()),
+            probe_addr: format!("http://{}", probe.local_addr().unwrap()),
+            key: uuid::Uuid::new_v4().simple().to_string(),
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(6))
+                .build()
+                .map_err(|_| "控制接口初始化失败")?,
+        };
+        let mut users = vec![];
+        let mut rules = vec![];
+        for id in cfg["proxy-groups"][0]["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .filter_map(Value::as_str)
+        {
+            users.push(json!({"username":id,"password":api.key}));
+            rules.push(json!(format!("AND,((IN-NAME,probe),(IN-USER,{id})),{id}")));
+        }
+        rules.push(json!("IN-NAME,probe,REJECT"));
+        rules.extend(cfg["rules"].as_array().unwrap().iter().cloned());
+        cfg["rules"] = json!(rules);
+        cfg["listeners"] = json!([{"name":"probe","type":"http","listen":"127.0.0.1","port":probe.local_addr().unwrap().port(),"users":users}]);
+        cfg["mixed-port"] = json!(port.local_addr().unwrap().port());
+        cfg["external-controller"] = json!(control.local_addr().unwrap().to_string());
+        cfg["secret"] = json!(&api.key);
+        std::fs::create_dir_all(&dir).map_err(|_| "无法创建内核工作目录")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("-d")
+            .arg(&dir)
+            .args(["-f", "-"])
+            .current_dir(&dir)
+            .creation_flags(0x08000000)
+            .env_remove("ALL_PROXY")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        drop((port, control, probe));
+        let child = cmd.spawn().map_err(|_| "Mihomo 启动失败")?;
+        let mut k = Self { child, job: 0, api };
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return Err("无法创建内核进程组".into());
+            }
+            k.job = h as usize;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                h,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == 0
+                || AssignProcessToJobObject(h, k.child.as_raw_handle()) == 0
+            {
+                return Err("无法绑定内核生命周期".into());
+            }
+        }
+        k.child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cfg.to_string().as_bytes())
+            .map_err(|_| "无法载入内核配置")?;
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(80));
+            if !k.alive() {
+                return Err("内核拒绝配置，请检查订阅的协议和参数".into());
+            }
+            if k.api.selected().is_some() && TcpStream::connect(addr).is_ok() {
+                return Ok(k);
+            }
+        }
+        Err("内核未就绪，请检查端口和版本".into())
+    }
+    pub fn run(cfg: Value) -> R<Self> {
+        Self::start(cfg, win::LOCAL, win::root().join("core"))
+    }
+    pub fn validate(cfg: Value, check: usize) -> R<()> {
+        let addr = free()?.local_addr().unwrap().to_string();
+        let k = Self::start(cfg, &addr, win::root().join("check"))?;
+        if check > 0 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for offset in 0..check.min(6) {
+                let api = k.api.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    let id = format!("N{}", offset * check / check.min(6));
+                    let _ = tx.send(
+                        api.delay(&id, "https://chatgpt.com/robots.txt", "200")
+                            .is_some(),
+                    );
+                });
+            }
+            drop(tx);
+            if !rx.into_iter().any(|ok| ok) {
+                return Err("新订阅抽检未通过，保留旧缓存".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    fn mock(tag: &'static str) -> u16 {
+        let s = free().unwrap();
+        let port = s.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in s.incoming().flatten() {
+                let mut buf = [0; 4096];
+                let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = c.read(&mut buf);
+                if buf.starts_with(b"CONNECT ") {
+                    let _ = c.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                    let _ = c.read(&mut buf);
+                }
+                let code = if tag == "two" && String::from_utf8_lossy(&buf).contains("/check2") {
+                    "403 Forbidden"
+                } else {
+                    "200 OK"
+                };
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tag}",
+                    tag.len()
+                );
+            }
+        });
+        port
+    }
+    #[test]
+    #[ignore = "requires local Mihomo"]
+    fn routing() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let nodes = vec![
+            json!({"name":"N1","type":"http","server":"127.0.0.1","port":mock("one")}),
+            json!({"name":"N2","type":"http","server":"127.0.0.1","port":mock("two")}),
+        ];
+        let address = free().unwrap().local_addr().unwrap().to_string();
+        let dir = exe.parent().unwrap().join("route-test");
+        for process in [name, "other-test.exe"] {
+            let k = Kernel::start(
+                config(nodes.clone(), Some(mock("original")), process),
+                &address,
+                dir.clone(),
+            )
+            .unwrap();
+            assert!(k
+                .api
+                .delay("N1", "http://routing.invalid/", "200")
+                .is_some());
+            assert!(k
+                .api
+                .delay("N1", "http://routing.invalid/", "204")
+                .is_none());
+            assert!(k
+                .api
+                .delay("N2", "http://routing.invalid/check2", "403")
+                .is_some());
+            for (id, expected) in [("N1", "one"), ("N2", "two")] {
+                k.api.select(id).unwrap();
+                let got = Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
+                    .timeout(Duration::from_secs(4))
+                    .build()
+                    .unwrap()
+                    .get("http://routing.invalid/")
+                    .send()
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .text()
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    if process == name {
+                        expected
+                    } else {
+                        "original"
+                    }
+                );
+            }
+        }
+    }
+}
