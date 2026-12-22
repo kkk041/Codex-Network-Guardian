@@ -49,6 +49,73 @@ pub struct Api {
     base: String,
     key: String,
     probe_addr: String,
+    entry_addr: String,
+}
+#[derive(Default)]
+pub struct Connections {
+    pub counts: [usize; 2],
+    pub routes: Vec<(String, &'static str)>,
+}
+fn summarize(v: &Value) -> Option<Connections> {
+    let mut result = Connections::default();
+    let rows = v.get("connections")?;
+    if rows.is_null() {
+        return Some(result);
+    }
+    for row in rows.as_array()? {
+        let meta = &row["metadata"];
+        if matches!(meta["sourceIP"].as_str(), Some("127.0.0.2" | "127.0.0.3"))
+            || meta["inboundName"] == "probe"
+            || meta["inboundUser"].as_str().is_some_and(|u| !u.is_empty())
+        {
+            continue;
+        }
+        let Some(chain) = row["chains"].as_array() else {
+            continue;
+        };
+        let target = if let Some(track) = Track::ALL
+            .into_iter()
+            .find(|t| chain.iter().any(|v| v == t.group()))
+        {
+            result.counts[track as usize] += 1;
+            if track == Track::Daily {
+                "daily"
+            } else {
+                "codex"
+            }
+        } else if chain.iter().any(|v| v == "DIRECT") {
+            "direct"
+        } else {
+            continue;
+        };
+        if result.routes.len() >= 12 {
+            continue;
+        }
+        let Some(host) = meta["host"].as_str() else {
+            continue;
+        };
+        let host = host.trim_end_matches('.');
+        if !host.contains('.')
+            || host.len() > 253
+            || host.parse::<std::net::IpAddr>().is_ok()
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            continue;
+        }
+        let pair = (host.to_ascii_lowercase(), target);
+        if !result.routes.contains(&pair) {
+            result.routes.push(pair);
+        }
+    }
+    Some(result)
 }
 impl Api {
     fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
@@ -81,29 +148,17 @@ impl Api {
                 .into(),
         )
     }
-    pub fn connections(&self) -> Option<[usize; 2]> {
+    pub fn connections(&self) -> Option<Connections> {
         let v = self
             .get("/connections")
             .timeout(Duration::from_millis(900))
             .send()
             .ok()?
+            .error_for_status()
+            .ok()?
             .json::<Value>()
             .ok()?;
-        let mut counts = [0; 2];
-        if v["connections"].is_null() && v.get("connections").is_some() {
-            return Some(counts);
-        }
-        for c in v["connections"].as_array()? {
-            for track in Track::ALL {
-                if c["chains"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|x| x == track.group()))
-                {
-                    counts[track as usize] += 1;
-                }
-            }
-        }
-        Some(counts)
+        summarize(&v)
     }
     fn delay(&self, id: &str, url: &str, expected: &str) -> Option<u64> {
         let proxy = reqwest::Proxy::all(&self.probe_addr)
@@ -119,6 +174,34 @@ impl Api {
         let start = std::time::Instant::now();
         let resp = client.get(url).send().ok()?;
         (resp.status().as_str() == expected).then(|| (start.elapsed().as_millis() as u64).max(1))
+    }
+    fn entry_get(&self, track: Track, url: &str) -> Option<reqwest::blocking::Response> {
+        let source = std::net::Ipv4Addr::new(127, 0, 0, 2 + track as u8);
+        Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(&self.entry_addr).ok()?)
+            .local_address(std::net::IpAddr::V4(source))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(7))
+            .build()
+            .ok()?
+            .get(url)
+            .send()
+            .ok()
+    }
+    pub fn check_entry(&self, track: Track, id: &str) -> bool {
+        let check = |url, status: u16| {
+            self.entry_get(track, url)
+                .is_some_and(|res| res.status().as_u16() == status)
+        };
+        let ok = match track {
+            Track::Codex => check("https://chatgpt.com/robots.txt", 200),
+            Track::Daily => {
+                check("https://www.gstatic.com/generate_204", 204)
+                    || check("https://cp.cloudflare.com/generate_204", 204)
+            }
+        };
+        ok && self.selected(track).as_deref() == Some(id)
     }
     fn daily(&self, id: &str) -> Option<u64> {
         self.delay(id, "https://www.gstatic.com/generate_204", "204")
@@ -174,18 +257,22 @@ pub fn config(nodes: Vec<Value>, up: Option<u16>, process: &str, routing: &Routi
  "proxy-groups":groups,"rules":routing.render(process,fallback)})
 }
 impl Kernel {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
     pub fn start(mut cfg: Value, addr: &str, dir: PathBuf) -> R<Self> {
         let exe = path().ok_or("找不到 mihomo.exe，请把完整压缩包解压到同一个文件夹。")?;
-        let port =
-            TcpListener::bind(addr).map_err(|_| "另一个程序正在用 17897 端口，请先关闭它。")?;
+        let port = TcpListener::bind(addr)
+            .map_err(|_| "17897 端口被占用，尚未更改网络。请检查是否重复启动。")?;
         let control = free()?;
         let probe = free()?;
         let api = Api {
             base: format!("http://{}", control.local_addr().unwrap()),
             probe_addr: format!("http://{}", probe.local_addr().unwrap()),
+            entry_addr: format!("http://{addr}"),
             key: uuid::Uuid::new_v4().simple().to_string(),
             client: Client::builder()
                 .no_proxy()
@@ -206,6 +293,18 @@ impl Kernel {
             rules.push(json!(format!("AND,((IN-NAME,probe),(IN-USER,{id})),{id}")));
         }
         rules.push(json!("IN-NAME,probe,REJECT"));
+        // Use the real mixed listener and the selected groups, not a node ID.
+        // Dedicated loopback sources scope these checks to the test destinations.
+        rules.push(json!(
+            "AND,((SRC-IP-CIDR,127.0.0.2/32),(DOMAIN,chatgpt.com)),Guard"
+        ));
+        if cfg["proxy-groups"].as_array().unwrap().len() > 1 {
+            for host in ["www.gstatic.com", "cp.cloudflare.com"] {
+                rules.push(json!(format!(
+                    "AND,((SRC-IP-CIDR,127.0.0.3/32),(DOMAIN,{host})),Daily"
+                )));
+            }
+        }
         rules.extend(cfg["rules"].as_array().unwrap().iter().cloned());
         cfg["rules"] = json!(rules);
         cfg["listeners"] = json!([{"name":"probe","type":"http","listen":"127.0.0.1","port":probe.local_addr().unwrap().port(),"users":users}]);
@@ -300,6 +399,36 @@ impl Kernel {
 mod tests {
     use super::*;
     use std::io::Read;
+    #[test]
+    fn routes_exclude_health_checks_and_never_include_urls() {
+        let sample = summarize(&json!({"connections":[
+            {"metadata":{"sourceIP":"127.0.0.2","host":"chatgpt.com"},"chains":["N1","Guard"]},
+            {"metadata":{"sourceIP":"127.0.0.3","host":"www.gstatic.com"},"chains":["Daily"]},
+            {"metadata":{"inboundName":"probe","host":"test.invalid"},"chains":["Guard"]},
+            {"metadata":{"host":"X.COM"},"chains":["N1","Daily"]},
+            {"metadata":{"host":"x.com"},"chains":["N1","Daily"]},
+            {"metadata":{"host":"api.openai.com"},"chains":["N0","Guard"]},
+            {"metadata":{"host":"qq.com"},"chains":["DIRECT"]},
+            {"metadata":{"host":"10.0.0.1"},"chains":["DIRECT"]},
+            {"metadata":{"host":"x.com/private?q=1"},"chains":["DIRECT"]},
+            {"metadata":{"host":"old.invalid"},"chains":["Before"]}
+        ]}))
+        .unwrap();
+        assert_eq!(sample.counts, [1, 2]);
+        assert_eq!(
+            sample.routes,
+            [
+                ("x.com".into(), "daily"),
+                ("api.openai.com".into(), "codex"),
+                ("qq.com".into(), "direct")
+            ]
+        );
+        assert!(summarize(&json!({})).is_none());
+        assert!(summarize(&json!({"connections":null}))
+            .unwrap()
+            .routes
+            .is_empty());
+    }
     fn mock(tag: &'static str) -> u16 {
         let s = free().unwrap();
         let port = s.local_addr().unwrap().port();
@@ -398,6 +527,13 @@ mod tests {
         routing
             .add(Rule {
                 kind: Kind::Domain,
+                value: "custom.x.com".into(),
+                target: Target::Codex,
+            })
+            .unwrap();
+        routing
+            .add(Rule {
+                kind: Kind::Domain,
                 value: "code.invalid".into(),
                 target: Target::Codex,
             })
@@ -413,6 +549,22 @@ mod tests {
         let k = Kernel::start(cfg, &addr, dir).unwrap();
         k.api.select(Track::Codex, "N0").unwrap();
         k.api.select(Track::Daily, "N1").unwrap();
+        assert_eq!(
+            k.api
+                .entry_get(Track::Codex, "http://chatgpt.com/robots.txt")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "first"
+        );
+        assert_eq!(
+            k.api
+                .entry_get(Track::Daily, "http://www.gstatic.com/generate_204")
+                .unwrap()
+                .text()
+                .unwrap(),
+            "second"
+        );
         let get = |url: &str| {
             Client::builder()
                 .proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap())
@@ -428,12 +580,22 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(get("http://sub.code.invalid/"), "first");
+        assert_eq!(get("http://x.com/"), "second");
+        assert_eq!(get("http://pbs.twimg.com/"), "second");
+        assert_eq!(get("http://custom.x.com/"), "first");
+        assert_eq!(get("http://api.openai.com/"), "first");
+        assert_eq!(get("http://claude.ai/"), "first");
+        assert_eq!(get("http://api.anthropic.com/"), "first");
         assert_eq!(get("http://other.invalid/"), "second");
         assert_eq!(
             get(&format!("http://127.0.0.1:{}/", mock("local"))),
             "local"
         );
         k.api.select(Track::Daily, "REJECT").unwrap();
+        assert!(!k
+            .api
+            .entry_get(Track::Daily, "http://cp.cloudflare.com/generate_204")
+            .is_some_and(|r| r.status().is_success()));
         assert_eq!(get("http://code.invalid/"), "first");
         assert_eq!(k.api.selected(Track::Daily).as_deref(), Some("REJECT"));
         assert!(k.api.connections().is_some());

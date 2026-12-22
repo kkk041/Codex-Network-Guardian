@@ -1,6 +1,6 @@
 use crate::{
     core::{self, Kernel, Track},
-    now,
+    diagnostics, now,
     routing::{Policy, Routing, Scope},
     sub::{self, Feed, R},
     win,
@@ -86,7 +86,15 @@ fn plain_record(text: &str) -> String {
             "已换回原来的网络。"
         }
         "已授权接管，等待健康线路" => "已允许管理网络，等找到能用的节点再切换。",
-        "已切回观察模式" => "现在只测速，不改变网络。",
+        "已切回观察模式" | "现在只测速，不改变网络。" => {
+            "代理未开启，测速不会改变上网方式。"
+        }
+        "管理范围已更改。现在只测速，想用新范围请重新开启网络管理。" => {
+            "管理范围已更改，请重新开启代理。"
+        }
+        "请关闭其他代理软件，再重新开启网络管理。" => {
+            "其他程序改了系统代理，请先检查连接。"
+        }
         "系统代理已接管，按进程分流" => "Guardian 已开始为 Codex 管理网络。",
         "检测已停止，内核已退出" => "已停止测速，代理组件已关闭。",
         "已恢复自动守护" => "已继续守护。",
@@ -266,13 +274,16 @@ fn choose(
         .filter(|(_, n)| n.good(t))
         .max_by_key(|(_, n)| (n.score, std::cmp::Reverse(n.delay)))
         .map(|(i, _)| i);
+    if active && current.is_some_and(|i| nodes[i].fail < 3 && nodes[i].quarantine <= t) {
+        return current;
+    }
     if let Some(i) = pin.filter(|&i| nodes[i].good(t)) {
         return Some(i);
     }
     if let Some(i) = current {
         let cur = &nodes[i];
         if cur.fail < 3 && cur.quarantine <= t {
-            if active || pin == Some(i) || cur.fail > 0 || t.saturating_sub(switched) < 300 {
+            if pin == Some(i) || cur.fail > 0 || t.saturating_sub(switched) < 300 {
                 return current;
             }
             if let Some(b) = best {
@@ -296,6 +307,7 @@ fn choose(
 pub enum Msg {
     Action(String, String, String),
     Result(u64, Track, usize, bool, Option<u64>),
+    Entry(u64, Track, usize, u64, bool),
     Notice(String),
     Feed(R<Feed>),
     Exit,
@@ -316,6 +328,35 @@ struct Lane {
     connections: Option<usize>,
     verify: bool,
     outage: Option<u64>,
+    entry: EntryCheck,
+}
+#[derive(Default)]
+struct EntryCheck {
+    pending: Option<u64>,
+    passed: Option<u64>,
+    failures: u8,
+    next: u64,
+}
+impl EntryCheck {
+    fn valid(&self, t: u64) -> bool {
+        self.failures == 0 && self.passed.is_some_and(|p| t.saturating_sub(p) < 90)
+    }
+    fn finish(&mut self, ticket: u64, success: bool, t: u64) -> bool {
+        if self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        if success {
+            self.passed = Some(t);
+            self.failures = 0;
+            self.next = t + 60;
+        } else {
+            self.passed = None;
+            self.failures = self.failures.saturating_add(1);
+            self.next = t + 4;
+        }
+        true
+    }
 }
 impl Lane {
     fn reset(&mut self, running: bool, t: u64) {
@@ -351,6 +392,7 @@ impl Lane {
     fn snapshot(&self, t: u64) -> Value {
         json!({"nodes":self.nodes,"current":self.current,"pin":self.pin,
             "inflight":self.inflight.len(),"pending":self.pending.len(),"connections":self.connections,
+            "entryOk":self.entry.valid(t),"entryFailed":self.entry.failures>0,"checking":self.entry.pending.is_some(),
             "verifying":self.verify,"trend":self.trend,"ready":self.live(t) && self.nodes[self.current.unwrap()].ready(t)})
     }
     fn record(
@@ -441,6 +483,7 @@ impl Lane {
         Ok(Some(format!("{} · {msg}", track.label())))
     }
     fn changed_node(&mut self, next: Option<usize>, t: u64) {
+        self.entry = EntryCheck::default();
         self.outage = None;
         self.trend.clear();
         self.current = next;
@@ -524,6 +567,10 @@ struct Guard {
     automatic: bool,
     deferred: bool,
     turn: usize,
+    diagnostics: Value,
+    routes: Vec<(String, &'static str)>,
+    ticket: u64,
+    control_misses: u8,
 }
 impl Guard {
     fn new(tx: Sender<Msg>, view: Arc<Mutex<Value>>) -> Self {
@@ -557,6 +604,10 @@ impl Guard {
             automatic: false,
             deferred: false,
             turn: 0,
+            diagnostics: Value::Null,
+            routes: Vec::new(),
+            ticket: 0,
+            control_misses: 0,
         };
         g.rebuild();
         g
@@ -633,29 +684,33 @@ impl Guard {
     fn publish(&self) {
         let t = now();
         *self.view.lock().unwrap() = json!({"codex":self.codex,"remaining":if self.codex{0}else{self.until.saturating_sub(t)},"running":self.k.is_some(),"take":self.db.take,"owned":self.owned,"paused":self.db.paused,
- "saver":self.saver,"routing":self.db.routing,"core":core::path().is_some(),"busy":self.busy,"deferred":self.deferred,"startup":win::startup(),"history":self.db.history,"error":self.error,
+ "diagnostics":self.diagnostics,"routes":self.routes,"saver":self.saver,"routing":self.db.routing,"core":core::path().is_some(),"busy":self.busy,"deferred":self.deferred,"startup":win::startup(),"history":self.db.history,"error":self.error,
  "lanes":{"codex":self.lanes[0].snapshot(t),"daily":self.db.routing.device().then(||self.lanes[1].snapshot(t))},
  "feeds":self.db.feeds.iter().map(|f|json!({"label":f.label,"kind":f.kind,"count":f.nodes.len(),"skipped":f.skipped,"updated":f.updated})).collect::<Vec<_>>()});
     }
     fn release(&mut self) -> R<()> {
         if self.owned {
-            win::restore()?;
+            let result = win::restore()?;
             self.owned = false;
+            self.routes.clear();
             for l in &mut self.lanes {
                 l.connections = None;
             }
-            self.log("已换回原来的网络。")
+            self.log(result)
         }
         Ok(())
     }
     fn stop(&mut self) -> R<()> {
         self.release()?;
+        self.routes.clear();
         if self.k.take().is_some() {
             self.save_quality();
             self.epoch += 1;
             self.last_tick = 0;
             self.route_checked = 0;
             self.checked = 0;
+            self.control_misses = 0;
+            self.upstream = None;
             for l in &mut self.lanes {
                 l.reset(false, 0);
             }
@@ -701,7 +756,7 @@ impl Guard {
         self.until = 0;
         self.refresh = Refresh::default();
         self.log(if scope_changed {
-            "管理范围已更改。现在只测速，想用新范围请重新开启网络管理。"
+            "管理范围已更改，请重新开启代理。"
         } else {
             "已保存上网规则，新的连接会按新规则走。"
         });
@@ -859,16 +914,34 @@ impl Guard {
                     "take" => {
                         let enable = a == "true";
                         if !enable {
-                            self.release()?
+                            self.release()?;
                         } else {
-                            win::previous()?.upstream()?;
+                            if self.cfg.is_empty() {
+                                return Err("请先导入一条订阅。".into());
+                            }
+                            if core::path().is_none() {
+                                return Err("请完整解压便携包，确认程序旁有 mihomo.exe。".into());
+                            }
+                            let original = win::previous()?;
+                            original.upstream()?;
+                            if !self.db.routing.device()
+                                && self.k.is_some()
+                                && self.upstream.as_ref() != Some(&original)
+                            {
+                                self.stop()?;
+                            }
+                            self.upstream = Some(original);
+                            self.db.paused = false;
+                        }
+                        for lane in &mut self.lanes {
+                            lane.entry = EntryCheck::default();
                         }
                         self.db.take = enable;
                         self.retry = 0;
                         self.log(if enable {
-                            "已允许管理网络，等找到能用的节点再切换。"
+                            "正在检查代理，确认能连上后才会切换。"
                         } else {
-                            "现在只测速，不改变网络。"
+                            "代理未开启，测速不会改变上网方式。"
                         })
                     }
                     "scan" | "pin" => {
@@ -905,6 +978,28 @@ impl Guard {
                 }
             }
             Msg::Notice(e) => return Err(e),
+            Msg::Entry(epoch, track, i, ticket, success) => {
+                let lane = &mut self.lanes[track as usize];
+                let t = now();
+                if epoch != self.epoch
+                    || !self.db.take
+                    || lane.current != Some(i)
+                    || !lane.entry.finish(ticket, success, t)
+                {
+                    return Ok(());
+                }
+                if !success && lane.entry.failures >= 3 {
+                    lane.nodes[i].quarantine = t + 90;
+                    lane.nodes[i].fail = 3;
+                    self.log(format!(
+                        "{} · #{} 通过代理连续 3 次没连上，正在找其他节点。",
+                        track.label(),
+                        i + 1
+                    ));
+                } else if !success && lane.entry.failures == 1 {
+                    self.log(format!("{} · 通过代理没连上，正在重试。", track.label()));
+                }
+            }
             Msg::Result(epoch, track, i, reach, ms) => {
                 if self.epoch == epoch {
                     if let Some(msg) = self.lanes[track as usize].record(track, i, reach, ms, now())
@@ -955,7 +1050,15 @@ impl Guard {
             return Ok(());
         }
         let t = now();
-        self.codex = win::codex();
+        let apps = win::watched_apps();
+        if let Some(apps) = &apps {
+            self.codex = apps.values().any(|&name| name == "codex");
+        }
+        self.diagnostics = diagnostics::snapshot(
+            apps.as_ref(),
+            self.upstream.as_ref(),
+            self.k.as_ref().map(Kernel::pid),
+        );
         if self.codex {
             self.until = t + 60
         }
@@ -970,10 +1073,15 @@ impl Guard {
         if self.owned && !win::Original::read()?.owned() {
             self.db.take = false;
             self.owned = false;
+            self.routes.clear();
+            for l in &mut self.lanes {
+                l.connections = None;
+            }
+            self.db.save()?;
             win::restore()?;
-            self.log("其他程序改了网络设置，Guardian 已停止管理。");
-            self.stop()?;
-            return Err("请关闭其他代理软件，再重新开启网络管理。".into());
+            self.log("Windows 已改用其他设置，Guardian 不会覆盖它。");
+            // Keep the listener alive for clients which cached our port.
+            return Err("系统代理已变，请先保留原代理，在「连接检查」确认后再开启。".into());
         }
         if self.k.as_mut().is_some_and(|k| !k.alive()) {
             self.stop()?;
@@ -986,6 +1094,12 @@ impl Guard {
             }
             self.retry = t + 30;
             let orig = win::Original::read()?;
+            if self.db.take && self.upstream.as_ref().is_some_and(|p| p != &orig) {
+                self.db.take = false;
+                self.db.save()?;
+                self.retry = 0;
+                return Err("Windows 的代理刚发生变化，请检查后重新开启。".into());
+            }
             let up = orig.upstream().ok().flatten();
             self.k = Some(Kernel::run(core::config(
                 self.cfg.clone(),
@@ -1012,6 +1126,7 @@ impl Guard {
             if resumed || (self.route_checked != 0 && route != self.route) {
                 // Ignore late replies from the old network, even for the same node id.
                 self.epoch += 1;
+                self.routes.clear();
                 for l in &mut self.lanes[..count] {
                     l.reset(true, t);
                 }
@@ -1026,14 +1141,23 @@ impl Guard {
         let api = self.k.as_ref().unwrap().api.clone();
         if self.owned && t >= self.checked + 5 {
             self.checked = t;
-            if let Some(counts) = api.connections() {
-                for (l, n) in self.lanes.iter_mut().zip(counts) {
+            if let Some(sample) = api.connections() {
+                self.control_misses = 0;
+                self.routes = sample.routes;
+                for (l, n) in self.lanes.iter_mut().zip(sample.counts) {
                     l.connections = Some(n);
                 }
             } else {
-                self.stop()?;
-                self.retry = t + 5;
-                return Err("代理组件没有回应，已换回原来的网络，5 秒后再试。".into());
+                self.routes.clear();
+                for l in &mut self.lanes {
+                    l.connections = None;
+                }
+                self.control_misses += 1;
+                if self.control_misses >= 3 {
+                    self.stop()?;
+                    self.retry = t + 5;
+                    return Err("代理组件连续 3 次没有回应，5 秒后再试。".into());
+                }
             }
         }
         for &track in &Track::ALL[..count] {
@@ -1054,13 +1178,34 @@ impl Guard {
         if self.lanes[..count].iter().all(|l| l.live(t)) {
             self.refresh = Refresh::default();
         }
-        // Never send ordinary web traffic into a still-empty Daily group.
-        if self.db.take && !self.owned && self.lanes[count - 1].live(t) {
+        if self.db.take {
+            for &track in &Track::ALL[..count] {
+                let l = &mut self.lanes[track as usize];
+                if !l.live(t) || l.entry.pending.is_some() || t < l.entry.next {
+                    continue;
+                }
+                let i = l.current.unwrap();
+                self.ticket += 1;
+                let ticket = self.ticket;
+                l.entry.pending = Some(ticket);
+                let (tx, api, epoch) = (self.tx.clone(), api.clone(), self.epoch);
+                thread::spawn(move || {
+                    let ok = api.check_entry(track, &format!("N{i}"));
+                    let _ = tx.send(Msg::Entry(epoch, track, i, ticket, ok));
+                });
+            }
+        }
+        if self.db.take && !self.owned && ready_to_take(&self.lanes[..count], t) {
+            if self.diagnostics["entry"] != true {
+                return Err("没有确认 17897 是 Guardian 的入口，已保留当前网络。".into());
+            }
             let orig = self.upstream.as_ref().unwrap();
             if win::Original::read()? != *orig {
+                self.db.take = false;
+                self.db.save()?;
                 self.stop()?;
                 self.retry = 0;
-                return Ok(());
+                return Err("Windows 的代理刚发生变化，请先保留原代理，再重新开启。".into());
             }
             if let Err(e) = orig.take() {
                 self.db.take = false;
@@ -1068,6 +1213,8 @@ impl Guard {
                 return Err(e);
             }
             self.owned = true;
+            self.diagnostics["mode"] = json!("guardian");
+            self.error.clear();
             self.checked = 0;
             self.log(if device {
                 "已开始管理整台电脑上使用系统代理的应用。"
@@ -1137,6 +1284,9 @@ impl Guard {
             self.log(e)
         }
     }
+}
+fn ready_to_take(lanes: &[Lane], t: u64) -> bool {
+    !lanes.is_empty() && lanes.iter().all(|l| l.live(t) && l.entry.valid(t))
 }
 pub fn launch(app: tauri::AppHandle, inbox: std::path::PathBuf) -> Bridge {
     let (tx, rx) = channel();
@@ -1307,6 +1457,8 @@ mod tests {
         assert_eq!(choose(&nodes, Some(0), None, 501, 400, false), Some(0));
         assert_eq!(choose(&nodes, Some(0), None, 501, 100, false), Some(1));
         assert_eq!(choose(&nodes, Some(0), None, 501, 100, true), Some(0));
+        assert_eq!(choose(&nodes, Some(0), Some(1), 501, 100, true), Some(0));
+        assert_eq!(choose(&nodes, Some(0), Some(1), 501, 100, false), Some(1));
         assert_eq!(choose(&nodes, Some(0), Some(0), 501, 100, false), Some(0));
         for i in 1..=3 {
             nodes[0].record(false, None, 502);
@@ -1316,6 +1468,27 @@ mod tests {
             )
         }
         assert_eq!(choose(&nodes, Some(0), None, 1000, 500, false), None);
+    }
+    #[test]
+    fn both_routes_need_recent_entry_checks_for_the_same_selection() {
+        let mut lanes = [Lane::default(), Lane::default()];
+        for l in &mut lanes {
+            l.nodes.push(Node::default());
+            l.nodes[0].record(true, Some(100), 100);
+            l.current = Some(0);
+            l.entry.pending = Some(42);
+        }
+        assert!(!ready_to_take(&lanes, 100));
+        assert!(lanes[1].entry.finish(42, true, 101));
+        assert!(!ready_to_take(&lanes, 101));
+        assert!(!lanes[0].entry.finish(41, true, 101));
+        assert!(lanes[0].entry.finish(42, true, 101));
+        assert!(ready_to_take(&lanes, 101));
+        assert!(!ready_to_take(&lanes, 191));
+        lanes[0].entry.pending = Some(43);
+        lanes[0].changed_node(None, 102);
+        assert!(!lanes[0].entry.finish(43, true, 103));
+        assert!(!ready_to_take(&lanes, 103));
     }
     #[test]
     fn saver_and_warning() {

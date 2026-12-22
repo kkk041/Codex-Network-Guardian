@@ -63,25 +63,27 @@ pub fn save(name: &str, bytes: &[u8]) -> R<()> {
         .and_then(|_| fs::rename(temp, root().join(name)))
         .map_err(|_| "设置没能保存到电脑，请检查磁盘空间和文件夹权限。".into())
 }
-pub fn codex() -> bool {
+pub fn watched_apps() -> Option<std::collections::HashMap<u32, &'static str>> {
+    let mut apps = std::collections::HashMap::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return false;
+            return None;
         }
         let mut p = PROCESSENTRY32W::default();
         p.dwSize = std::mem::size_of_val(&p) as u32;
         let mut ok = Process32FirstW(snap, &mut p);
         while ok != 0 {
             let n = p.szExeFile.iter().position(|&c| c == 0).unwrap_or(260);
-            if String::from_utf16_lossy(&p.szExeFile[..n]).eq_ignore_ascii_case("codex.exe") {
-                CloseHandle(snap);
-                return true;
+            if let Some(name) =
+                crate::diagnostics::app(&String::from_utf16_lossy(&p.szExeFile[..n]))
+            {
+                apps.insert(p.th32ProcessID, name);
             }
             ok = Process32NextW(snap, &mut p)
         }
         CloseHandle(snap);
-        false
+        Some(apps)
     }
 }
 pub fn saver() -> bool {
@@ -156,6 +158,7 @@ fn proxy_key() -> R<RegKey> {
         )
         .map_err(|_| "无法访问系统代理设置".into())
 }
+pub const PORT: u16 = 17897;
 pub const LOCAL: &str = "127.0.0.1:17897";
 #[derive(Serialize, Deserialize, PartialEq, Clone, Default)]
 pub struct Original {
@@ -185,7 +188,20 @@ impl Original {
         })
     }
     pub fn owned(&self) -> bool {
-        self.enabled == 1 && self.server.as_deref() == Some(LOCAL)
+        self.enabled == 1 && self.server.as_deref() == Some(LOCAL) && self.pac.is_empty()
+    }
+    pub fn mode(&self) -> &'static str {
+        if !self.pac.is_empty() {
+            "pac"
+        } else if self.owned() {
+            "guardian"
+        } else if self.enabled == 0 {
+            "off"
+        } else if self.upstream().is_ok() {
+            "local"
+        } else {
+            "other"
+        }
     }
     pub fn upstream(&self) -> R<Option<u16>> {
         if !self.pac.is_empty() {
@@ -201,10 +217,11 @@ impl Original {
                     .or_else(|| s.strip_prefix("localhost:"))
             })
             .and_then(|s| s.parse::<u16>().ok())
-            .filter(|&p| p > 0 && p != 17897)
+            .filter(|&p| p > 0 && p != PORT)
             .map(Some)
             .ok_or_else(|| {
-                "当前的代理设置不能安全替换，请先关闭其他代理软件，或联系网络管理员。".into()
+                "当前代理不是可替换的本机地址，已保留原设置。请检查 Windows 代理或联系网络管理员。"
+                    .into()
             })
     }
     fn set(&self) -> R<()> {
@@ -240,17 +257,46 @@ impl Original {
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|_| "不能保证退出后换回原来的网络，已取消这次更改。")?;
-        let r = Self {
+        if Self::read()? != *self {
+            return Err("网络设置刚发生变化，已取消切换。".into());
+        }
+        let target = Self {
             enabled: 1,
             server: Some(LOCAL.into()),
             pac: String::new(),
+        };
+        if let Err(e) = target.set() {
+            if Self::read().is_ok_and(|v| v.server == target.server && v.pac.is_empty()) {
+                let _ = self.set();
+            }
+            return Err(e);
         }
-        .set();
-        if r.is_err() {
-            let _ = self.set();
+        match Self::read() {
+            Ok(current) if current == target => Ok(()),
+            Ok(_) => {
+                Err("Windows 没有保持新代理设置。请保留原代理并检查是否有其他程序接管。".into())
+            }
+            Err(e) => {
+                let _ = restore();
+                Err(e)
+            }
         }
-        r
     }
+    fn safe_restore(&self, listening: impl FnOnce(u16) -> bool) -> R<(Self, bool)> {
+        let stale = self.upstream()?.is_some_and(|port| !listening(port));
+        let mut target = self.clone();
+        if stale {
+            target.enabled = 0;
+        }
+        Ok((target, stale))
+    }
+}
+pub fn listening(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &([127, 0, 0, 1], port).into(),
+        std::time::Duration::from_millis(400),
+    )
+    .is_ok()
 }
 pub fn previous() -> R<Original> {
     let path = root().join("restore.dat");
@@ -264,19 +310,35 @@ pub fn previous() -> R<Original> {
     }
     Ok(cur)
 }
-pub fn restore() -> R<()> {
+pub fn restore() -> R<&'static str> {
     let path = root().join("restore.dat");
     if !path.exists() {
-        return Ok(());
+        return Ok("没有需要还原的代理设置。");
     }
     if Original::read()?.owned() {
         let old = previous()?;
+        let (target, stale) = old.safe_restore(listening)?;
+        if stale {
+            save(
+                "previous-offline.dat",
+                &crypt(&serde_json::to_vec(&old).unwrap(), true)?,
+            )?;
+        }
         if Original::read()?.owned() {
-            old.set()?
+            target.set()?;
+            if Original::read()? != target {
+                return Err("Windows 代理设置有变动，请到连接检查里确认。".into());
+            }
+            let _ = fs::remove_file(path);
+            return Ok(if stale {
+                "原来的代理端口已关闭，已关掉系统代理并保留加密备份。需要代理的网站可能打不开。"
+            } else {
+                "已换回原来的网络。"
+            });
         }
     }
     let _ = fs::remove_file(path);
-    Ok(())
+    Ok("Windows 已改用其他设置，Guardian 没有覆盖它。")
 }
 pub fn watch(pid: u32) {
     use windows_sys::Win32::System::Threading::*;
@@ -304,6 +366,25 @@ mod tests {
         let b = crypt(b"test-only", true).unwrap();
         assert_ne!(b, b"test-only");
         assert_eq!(crypt(&b, false).unwrap(), b"test-only")
+    }
+    #[test]
+    fn stale_proxy_is_not_reenabled() {
+        let original = Original {
+            enabled: 1,
+            server: Some("127.0.0.1:7897".into()),
+            pac: String::new(),
+        };
+        let (safe, stale) = original
+            .safe_restore(|p| {
+                assert_eq!(p, 7897);
+                false
+            })
+            .unwrap();
+        assert!(stale);
+        assert_eq!(safe.mode(), "off");
+        assert_eq!(original.mode(), "local");
+        assert!(original.safe_restore(|_| true).unwrap().0 == original);
+        assert!(!safe.safe_restore(|_| panic!()).unwrap().1);
     }
     #[test]
     fn refuse_loop() {

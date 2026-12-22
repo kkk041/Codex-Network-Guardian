@@ -159,7 +159,30 @@ impl Routing {
         }
         rules.extend(self.rules.iter().map(Rule::render));
         rules.push(codex);
+        for app in [
+            "cc-switch.exe",
+            "cc_switch.exe",
+            "ccswitch.exe",
+            "cc switch.exe",
+        ] {
+            rules.push(format!("PROCESS-NAME,{app},Guard"));
+        }
         if self.policy == Policy::Smart {
+            for domain in [
+                "openai.com",
+                "chatgpt.com",
+                "oaistatic.com",
+                "oaiusercontent.com",
+                "claude.ai",
+                "claude.com",
+                "anthropic.com",
+                "claudeusercontent.com",
+            ] {
+                rules.push(format!("DOMAIN-SUFFIX,{domain},Guard"));
+            }
+            for domain in ["x.com", "twitter.com", "twimg.com", "t.co"] {
+                rules.push(format!("DOMAIN-SUFFIX,{domain},Daily"));
+            }
             for domain in [
                 "cn",
                 "baidu.com",

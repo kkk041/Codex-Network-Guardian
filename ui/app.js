@@ -14,13 +14,14 @@ const names = {
   feeds: "订阅",
   events: "守护记录",
   settings: "设置",
+  check: "连接检查",
   rules: "上网规则",
 };
 const scopes = { device: "整台电脑", codex: "仅 Codex" };
 const policies = { smart: "智能分流", direct: "默认直连", proxy: "默认代理" };
 const targets = { daily: "日常上网", codex: "Codex", direct: "直连" };
 const descriptions = {
-  smart: "常见国内网站直接访问，其他网站走日常线路",
+  smart: "常见国内网站直连，AI 网站走 Codex，其他走日常",
   direct: "其他网站直接访问，不经过节点",
   proxy: "其他网站都走日常线路",
 };
@@ -208,7 +209,7 @@ document.addEventListener("click", (e) => {
         modal(
           `改为${scopes[i]}？`,
           `<p>${i === "device" ? "使用 Windows 系统代理的应用会按上网规则分开走。日常上网和 Codex 分别选节点。" : "只为识别到的 Codex 连接选节点。其他应用沿用原来的上网方式。整机规则会保留，但不生效。"}</p>
-           <p>切换后只测速，不改变网络。需要时，请重新打开「管理网络」。</p>${restartNote()}`,
+           <p>切换范围后代理会关闭，请确认范围后重新开启代理。</p>${restartNote()}`,
           () => send(op, i),
           "切换范围",
         );
@@ -303,12 +304,12 @@ document.addEventListener("click", (e) => {
       if (s.take) send(op, false);
       else
         modal(
-          "允许 Guardian 管理网络？",
-          `<p>${device() ? `范围：整台电脑，${policies[s.routing.policy]}。日常上网和 Codex 分开选节点。请先关闭其他代理软件。` : "范围：仅 Codex。能识别为 codex.exe 的连接走所选节点，其他连接尝试沿用原代理或直接访问。"}</p>
-          <p>找到可用节点后，会把你的 Windows 系统代理设为本机 127.0.0.1:17897。使用它的应用可能需要重新连接。</p>
-          <small>暂停或退出会尝试换回原设置。下次继续或启动时仍可自动管理，直到你关闭这个开关。</small>`,
+          "开启 Guardian 代理？",
+          `<p>${device() ? `整台电脑 · ${policies[s.routing.policy]}。日常和 Codex 两条线路都通过检查后，才会切换 Windows 系统代理。` : "仅 Codex。其他应用可能仍需原代理。要替代 GW，请先改为「整台电脑」。"}</p>
+          <p>先别退出 GW。切换到 127.0.0.1:17897 后，请新开网页和短对话，再看「连接检查」。</p>
+          <small>开启会继续守护。暂停或退出时尝试换回原设置；下次启动仍会自动连接，直到你关掉代理开关。</small>`,
           () => send(op, true),
-          "允许管理",
+          "确认开启",
         );
       break;
     case "startup":
@@ -348,30 +349,63 @@ const fresh = (n) =>
   n?.delay != null &&
   Date.now() / 1000 - n.last < 180 &&
   !(n.quarantine > Date.now() / 1000);
-function mode(n) {
+const watched = {browser: "浏览器", codex: "Codex", switch: "CC Switch"};
+const onOld = (p) => p === 7897 || (p && p === s.diagnostics?.old);
+function oldApps() {
+  return Object.keys(watched).filter(key => s.diagnostics?.[key]?.ports?.some(onOld));
+}
+function mode() {
+  const d = s.diagnostics;
+  if (s.owned && (s.paused || !s.take || !s.running || d?.mode !== "guardian" || d.entry !== true))
+    return ["连接异常", "amber"];
   if (s.paused) return ["已暂停", "muted"];
   if (!s.core) return ["缺少代理组件", "amber"];
   if (!s.nodes.length) return [s.busy ? "正在导入" : "还没导入订阅", "muted"];
-  if (!s.running)
-    return [device() || s.codex ? "正在启动" : "等待 Codex", "muted"];
-  if (!n)
-    return [
-      s.pending || s.inflight ? "正在测速" : "暂时没找到可用节点",
-      "amber",
-    ];
-  if (n.fail > 0) return ["没连上，正在重试", "amber"];
-  if (s.verifying || !fresh(n)) return ["正在重新检查", "blue"];
-  if (s.owned) return ["正在管理网络", "good"];
-  return [s.take ? "等待连接" : "只测速", "blue"];
+  if (!s.take) return ["未开启代理", "muted"];
+  if (!s.running && !device() && !s.codex) return ["等待 Codex", "muted"];
+  const lanes = device() ? [s.lanes.daily, s.lanes.codex] : [s.lanes.codex];
+  if (lanes.some(l => l?.entryFailed)) return ["线路重试中", "amber"];
+  if (!s.owned || lanes.some(l => !l?.entryOk || l.current == null || l.verifying))
+    return ["正在连接", "blue"];
+  return oldApps().length ? ["仍在用原代理", "amber"] : ["代理已开启", "good"];
+}
+const startButton = () => btn("take", "play", "开启代理", "开启代理", false, "primary");
+const checkButton = () => btn("goto:check", "radar", "连接检查", "连接检查", false, "advice");
+function check() {
+  const d = s.diagnostics ?? {};
+  const old = oldApps();
+  const windows = {guardian: "127.0.0.1:17897", local: `原代理 · ${d.old ?? "端口未知"}`, off: "未开启系统代理", pac: "自动配置脚本", other: "其他代理"}[d.mode] ?? "暂时读不到设置";
+  const badge = (ok) => ok ? `<span class="good">${icons["circle-check"]}</span>` : "";
+  const lane = (k) => {
+    const l = s.lanes[k];
+    if (!l) return "";
+    const ok = s.running && d.entry && l.entryOk && !l.entryFailed && !l.verifying;
+    return line(targets[k] + "线路", !s.running ? "代理组件未运行" : l.entryFailed ? "没连上，正在重试" : ok ? "已通过代理入口测试" : l.checking ? "正在检查" : "等待验证", badge(ok));
+  };
+  const routes = s.routes ?? [];
+  return `<div class="inside settings checks">
+    <div class="check-tip ${old.length || !device() ? "amber" : ""}">${old.length ? `${old.map(k => watched[k]).join("、")} 仍在使用原代理，请先不要退出 GW。` : !device() ? "仅 Codex 模式可能依赖原代理，不能直接替代 GW。" : d.mode !== "guardian" || !s.owned ? "Windows 还没切到 Guardian，先别退出原代理。" : "新开网页和短对话，核对下方端口。没看到连接不代表已经切换。"}</div>
+    ${line("Windows 系统代理", windows, badge(d.mode === "guardian" && s.owned))}
+    ${line("Guardian 入口 · 17897", d.entry == null ? "暂时无法确认" : d.entry ? "本次启动的代理组件正在监听" : "尚未确认入口可用", badge(d.entry))}
+    ${lane("daily")}${lane("codex")}
+    ${Object.entries(watched).map(([k, label]) => {
+      const a = d[k], ports = a?.ports ?? [];
+      const desc = !a ? "暂时读不到连接" : !a.running ? "未运行" : !ports.length ? "暂时没观察到连接" : ports.map(p => `${p} · ${onOld(p) ? "原代理" : p === 17897 ? d.entry ? "Guardian" : "入口待确认" : "本地转发"}`).join("，");
+      return line(label, ports.some(onOld) ? `<span class="amber">${desc}</span>` : desc, "");
+    }).join("")}
+    ${d.old ? line(`原代理 · ${d.old}`, d.oldListening == null ? "暂时无法确认" : d.oldListening ? "端口还在运行" : "端口已关闭", "") : ""}
+    <h3 class="check-caption">当前分流</h3>
+    ${routes.map(([host, target]) => line(esc(host), targets[target] ?? "其他", "")).join("") || "<small>暂时没观察到网站连接</small>"}
+    </div>`;
 }
 function home(n, status, tone) {
   const pause = btn("pause", "play", "继续守护", "继续守护", false, "primary");
-  if (s.paused)
+  if (s.paused && (s.take || s.owned || !s.nodes.length))
     return empty(
       "circle-pause",
       "守护已暂停",
       s.owned ? "还没换回原来的网络，请查看守护记录" : "已停止自动测速",
-      pause,
+      pause + checkButton(),
     );
   if (!s.core)
     return empty(
@@ -394,9 +428,9 @@ function home(n, status, tone) {
   if (!s.running)
     return empty(
       "radio",
-      device() || s.codex ? "正在启动代理组件" : "等待 Codex 启动",
-      `已导入 ${s.nodes.length} 个节点`,
-      btn("goto:nodes", "server", "查看节点", "查看节点", false, "primary"),
+      s.paused ? "未开启代理" : status,
+      `已导入 ${s.nodes.length} 个节点 · ${s.paused ? "守护已暂停" : !device() && !s.codex ? "等待 Codex 启动" : "正在启动代理组件"}`,
+      (s.take ? "" : startButton()) + checkButton(),
     );
   if (!n) {
     const tested = s.nodes.filter((v) => v.last).length;
@@ -404,23 +438,21 @@ function home(n, status, tone) {
       "radar",
       status,
       `已测 ${tested} / ${s.nodes.length} · ${s.busy ? "正在更新订阅" : s.owned ? "这条线路暂时不能用" : "还没找到能用的节点"}`,
-      btn("goto:nodes", "server", "查看节点", "查看节点", false, "primary"),
+      (s.take ? btn("goto:nodes", "server", "查看节点", "查看节点", false, "primary") : startButton()) + checkButton(),
     );
   }
   const usable = s.nodes.filter(fresh).length;
   const age = Math.max(0, Math.floor(Date.now() / 1000 - n.last));
-  const note = s.owned
+  const note = oldApps().length && s.owned ? "先别退出原代理" : s.owned
     ? s.connections == null
       ? "正在检查哪些连接用了这条线路"
       : s.connections > 0
-        ? `${s.connections} 个连接正在用，暂时不换节点`
-        : "还没有应用在用这条线路"
-    : s.take
-      ? "正在等可用的线路，暂未改变网络"
-      : "只在测速，还没改变网络";
-  const advice = !s.take && !s.owned && s.ready && fresh(n);
+        ? `${s.connections} 个连接正在用`
+        : "暂时没观察到连接"
+    : "验证通过后再切换";
+  const advice = !s.take && !s.owned;
   return `<div class="live">
-    <div class="row"><span class="indicator ${tone}"><i class="dot ${tone}"></i>${status}</span><small>${track === "daily" ? "网页响应时间" : "ChatGPT 响应时间"}</small></div>
+    <div class="row"><span class="indicator ${tone}"><i class="dot ${tone}"></i>${status}</span><small>${track === "daily" ? "网页测试延迟" : "ChatGPT 测试延迟"}</small></div>
     <div class="readout"><b>${fresh(n) ? n.delay : "--"}</b><span>毫秒</span><small>${n.last ? age + " 秒前测得" : "等待测速"}</small></div>
     <div class="plot"><canvas aria-label="这个节点最近的延迟变化"></canvas>${s.trend.length < 2 ? "<small>再测几次就会显示曲线</small>" : ""}</div>
     <div class="stats">
@@ -429,7 +461,7 @@ function home(n, status, tone) {
       <div title="最近 3 分钟测过、最后一次能连上的节点"><small>可用节点</small><b>${usable} / ${s.nodes.length}</b></div>
     </div>
     <button class="route" data-cmd="goto:nodes" title="查看节点与评分">${icons[s.pin === s.current ? "lock-keyhole" : "route"]}<span class="grow"><span class="truncate">${esc(n.name)}</span><small class="truncate">${esc(n.source)} · ${esc(n.proto.toUpperCase())} · ${n.score} 分</small></span>${icons["chevron-right"]}</button>
-    ${advice ? btn("goto:settings", "eye", "打开网络设置", "线路稳定，去设置里开启管理" + icons["chevron-right"], false, "note advice") : `<div class="note">${icons[s.owned ? "shield-check" : "eye"]}${note}</div>`}
+    <div class="row check-row">${advice ? startButton() : `<div class="note">${icons[tone === "good" ? "shield-check" : "eye"]}${note}</div>`}${checkButton()}</div>
     </div>`;
 }
 function draw() {
@@ -560,7 +592,8 @@ function events() {
 function settings() {
   const { scope, policy, rules } = s.routing;
   return `<div class="inside settings">
-    ${line("管理网络", s.owned ? "正在管理使用系统代理的应用" : s.paused ? "已暂停，暂不管理网络" : !s.take ? "只测速，不改变网络" : !s.nodes.length ? "等待导入订阅" : !device() && !s.codex ? "等待 Codex 启动" : "已允许，等待可用线路", toggle("take", "管理网络", s.take))}
+    ${line("开启代理", mode()[0], toggle("take", "开启代理", s.take))}
+    ${line("连接检查", "查看 Windows、浏览器和转发程序", btn("goto:check", "chevron-right", "连接检查"))}
     <div class="option"><h3>管理范围</h3>${choices("scope", scopes, scope)}<small>${device() ? "只影响使用 Windows 系统代理的应用" : "其他应用沿用原来的上网方式"}</small></div>
     ${
       device()
@@ -572,7 +605,7 @@ function settings() {
     ${line("登录 Windows 时启动", "启动后显示在任务栏托盘", toggle("startup", "登录 Windows 时启动", s.startup))}
     ${line("浮窗置顶", topmost ? "始终显示在其他窗口上方" : "允许其他窗口盖住浮窗", toggle("top", "浮窗置顶", topmost))}
     ${line("代理组件 · Mihomo", s.running ? "正在运行" : s.core ? "已找到" : "没找到，请完整解压便携包", icons[s.core ? "circle-check" : "circle-alert"])}
-    ${line("使用说明", "Codex Network Guardian · v0.3.1", btn("guide", "circle-question-mark", "使用说明"))}</div>`;
+    ${line("使用说明", "Codex Network Guardian · v0.4.0", btn("guide", "circle-question-mark", "使用说明"))}</div>`;
 }
 function rules() {
   const list = s.routing.rules;
@@ -581,13 +614,13 @@ function rules() {
 }
 function render() {
   const n = s.nodes[s.current],
-    [label, tone] = mode(n);
+    [label, tone] = mode();
   const error = localError || (dismissed !== s.error ? s.error : "");
   const ready = fresh(n) && !s.paused && s.running;
   if (innerHeight < 120) {
     html(
       "#pill",
-      `${mark}<div class="grow"><b class="truncate ${error ? "amber" : tone}">${error ? "请查看提示" : label}</b><small class="truncate">${targets[track]}</small></div>
+      `${mark}<div class="grow"><b class="truncate ${error ? "amber" : tone}">${error ? "请查看提示" : label}</b><small class="truncate">${track === "daily" ? "网页测试延迟" : "AI 测试延迟"}</small></div>
       <strong>${ready ? n.delay : "--"} <span>毫秒</span></strong>${btn("expand", "chevron-down", "展开浮窗")}`,
     );
     return;
@@ -629,7 +662,7 @@ function render() {
   const content =
     page === "home"
       ? home(n, label, tone)
-      : { nodes, feeds, events, settings, rules }[page]();
+      : { nodes, feeds, events, settings, rules, check }[page]();
   html("main", content);
   const footerStatus = device()
     ? `整台电脑 · ${policies[s.routing.policy]}`
@@ -645,7 +678,7 @@ function render() {
   ];
   html(
     "footer",
-    `<span class="indicator"><i class="dot ${s.codex ? "good" : "muted"}"></i>${footerStatus}</span><div class="group">
+    `<span class="indicator"><i class="dot ${tone}"></i>${footerStatus}</span><div class="group">
     ${tools.map(([key, icon, title]) => btn("goto:" + key, icon, title, "", false, page === key ? "active" : "")).join("")}
     ${btn("pause", s.paused ? "play" : "pause", s.paused ? "继续守护" : "暂停守护", "", false, s.paused ? "mint" : "")}</div>`,
   );

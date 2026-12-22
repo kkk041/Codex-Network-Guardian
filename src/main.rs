@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod core;
+mod diagnostics;
 mod floating;
 mod guard;
 mod routing;
@@ -42,7 +43,7 @@ async fn open_guide(app: tauri::AppHandle, topic: Option<String>) -> Result<(), 
     let section = match topic.as_deref() {
         Some(
             id @ ("settings" | "rules" | "metrics" | "nodes" | "feeds" | "events" | "window"
-            | "trouble" | "privacy"),
+            | "trouble" | "privacy" | "check"),
         ) => id,
         _ => "start",
     };
