@@ -2,6 +2,7 @@
 mod core;
 mod floating;
 mod guard;
+mod routing;
 mod sub;
 mod win;
 use guard::{Bridge, Msg};
@@ -33,7 +34,34 @@ fn action(state: tauri::State<Bridge>, op: String, a: String, b: String) -> Resu
     state
         .tx
         .send(Msg::Action(op, a, b))
-        .map_err(|_| "守护线程已停止".into())
+        .map_err(|_| "程序没能继续工作，请退出后重新打开。".into())
+}
+#[tauri::command]
+async fn open_guide(app: tauri::AppHandle, topic: Option<String>) -> Result<(), String> {
+    let section = match topic.as_deref() {
+        Some(
+            id @ ("settings" | "rules" | "metrics" | "nodes" | "feeds" | "events" | "window"
+            | "trouble" | "privacy"),
+        ) => id,
+        _ => "start",
+    };
+    let script = format!("window.guardianTopic = {}; window.dispatchEvent(new CustomEvent('guardian-topic', {{detail: window.guardianTopic}}));", serde_json::json!(section));
+    let err = || "打不开使用说明，请重新打开 Guardian，或查看便携包里的使用说明。".to_string();
+    if let Some(w) = app.get_webview_window("guide") {
+        w.eval(&script).map_err(|_| err())?;
+        w.show().map_err(|_| err())?;
+        w.unminimize().map_err(|_| err())?;
+        return w.set_focus().map_err(|_| err());
+    }
+    tauri::WebviewWindowBuilder::new(&app, "guide", tauri::WebviewUrl::App("guide.html".into()))
+        .title("使用说明 · Codex Network Guardian")
+        .initialization_script(script)
+        .inner_size(880., 650.)
+        .min_inner_size(430., 360.)
+        .center()
+        .build()
+        .map(|_| ())
+        .map_err(|_| err())
 }
 fn main() {
     let args: Vec<_> = std::env::args().collect();
@@ -49,15 +77,21 @@ fn main() {
     };
     let silent = args.iter().any(|x| x == "--tray");
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![status, action, floating::widget])
+        .invoke_handler(tauri::generate_handler![
+            status,
+            action,
+            floating::widget,
+            open_guide
+        ])
         .setup(move |app| {
             let w = app.get_webview_window("main").unwrap();
             floating::setup(&w)?;
             let menu = MenuBuilder::new(app)
                 .text("show", "显示浮窗")
-                .text("pause", "暂停 / 恢复守护")
+                .text("pause", "暂停 / 继续")
+                .text("guide", "使用说明")
                 .separator()
-                .text("exit", "恢复代理并退出")
+                .text("exit", "换回原网络并退出")
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -66,6 +100,15 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show(app),
+                    "guide" => {
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(e) = open_guide(app.clone(), None).await {
+                                let _ = app.state::<Bridge>().tx.send(Msg::Notice(e));
+                                show(&app)
+                            }
+                        });
+                    }
                     "pause" => {
                         let _ = app.state::<Bridge>().tx.send(Msg::Action(
                             "pause".into(),
@@ -98,6 +141,9 @@ fn main() {
             Ok(())
         })
         .on_window_event(|w, event| {
+            if w.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = w.hide();

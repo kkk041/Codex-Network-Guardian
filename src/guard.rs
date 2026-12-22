@@ -1,6 +1,7 @@
 use crate::{
-    core::{self, Kernel},
+    core::{self, Kernel, Track},
     now,
+    routing::{Policy, Routing, Scope},
     sub::{self, Feed, R},
     win,
 };
@@ -15,6 +16,8 @@ use std::{
 
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(default = "Routing::legacy")]
+    routing: Routing,
     feeds: Vec<Feed>,
     take: bool,
     paused: bool,
@@ -26,11 +29,16 @@ impl Store {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let bytes = std::fs::read(path).map_err(|_| "无法读取本地订阅")?;
+        let bytes = std::fs::read(path).map_err(|_| "打不开已保存的订阅，请检查文件权限。")?;
         Self::decode(&win::crypt(&bytes, false)?)
     }
     fn decode(bytes: &[u8]) -> R<Self> {
-        let mut db: Self = serde_json::from_slice(bytes).map_err(|_| "本地订阅读取失败")?;
+        let mut db: Self =
+            serde_json::from_slice(bytes).map_err(|_| "读不懂已保存的设置，暂时不会改动它们。")?;
+        db.routing.validate()?;
+        for (_, text) in &mut db.history {
+            *text = plain_record(text);
+        }
         // Older caches can contain a fragment. Compare updates with the same
         // canonical URL that fetch() returns, without rewriting signed queries.
         for feed in &mut db.feeds {
@@ -44,6 +52,72 @@ impl Store {
             &win::crypt(&serde_json::to_vec(self).unwrap(), true)?,
         )
     }
+}
+fn plain_record(text: &str) -> String {
+    if let Some((id, detail)) = text.split_once(' ').filter(|(id, _)| id.starts_with('#')) {
+        if let Some(rest) = detail.strip_prefix("预警：") {
+            let (why, last) = rest.split_once("，上次 ").unwrap_or((rest, "未知"));
+            let reason = match why {
+                "辅助站可达，目标站未通过" => "其他网站能打开，但这次没连上 ChatGPT",
+                "目标站和辅助站均未通过" => "两个测试网站都没连上",
+                _ => "这次没连上",
+            };
+            let previous = if last == "未知" {
+                String::new()
+            } else {
+                format!("上次用时 {}。", last.replace(" ms", " 毫秒"))
+            };
+            return format!("Codex · {id} {reason}，正在重试。{previous}");
+        }
+        if let Some(wait) = detail.strip_prefix("目标站探测恢复，耗时 ") {
+            return format!("Codex · {id} 又能连上了。从第一次没连上到现在过了 {wait}。");
+        }
+        if detail.contains("暂时隔离") {
+            let reason = if detail.starts_with("连续失败") {
+                "连续 3 次没连上"
+            } else {
+                "换过去后没连上"
+            };
+            return format!("Codex · {id} {reason}，先跳过它，正在找其他节点。");
+        }
+    }
+    match text {
+        "已释放 Windows 系统代理" | "无健康候选线路，已回退原网络" => {
+            "已换回原来的网络。"
+        }
+        "已授权接管，等待健康线路" => "已允许管理网络，等找到能用的节点再切换。",
+        "已切回观察模式" => "现在只测速，不改变网络。",
+        "系统代理已接管，按进程分流" => "Guardian 已开始为 Codex 管理网络。",
+        "检测已停止，内核已退出" => "已停止测速，代理组件已关闭。",
+        "已恢复自动守护" => "已继续守护。",
+        "已锁定首选节点，失效时允许回退" => {
+            "已选好优先使用的节点，连不上时会换一个。"
+        }
+        "已解除锁定" => "已改回自动选节点。",
+        "订阅已通过内核校验并保存" => "已检查并保存订阅。",
+        "检测到 Codex，开始分批测速" => "Codex 已打开，正在逐个检查节点。",
+        "检测到运行间隔或本地出口地址变化，重新评估线路" => {
+            "电脑刚唤醒或换了网络，正在重新测速。"
+        }
+        "未检测到本地路由，暂缓刷新订阅" => "电脑似乎没联网，稍后再更新订阅。",
+        "全部节点连续三次失败，重新拉取订阅" => {
+            "所有节点都连续 3 次没连上，正在更新订阅。"
+        }
+        "其他程序更改了系统代理，已取消接管" | "系统代理已被其他程序修改，不会争抢设置" => {
+            "其他程序改了网络设置，Guardian 已停止管理。"
+        }
+        "内核异常退出，将自动重试" => "代理组件意外关闭了，稍后会再试。",
+        "无法确认内核状态，已回退原网络" => "代理组件没有回应，已换回原来的网络。",
+        _ => {
+            return text
+                .replace("已选择线路 #", "已选节点 #")
+                .replace("，评分 ", "，得分 ")
+                .replace("观察模式", "只测速")
+                .replace("恢复守护", "继续守护")
+                .replace("接管系统代理", "管理网络")
+        }
+    }
+    .into()
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Quality {
@@ -221,7 +295,8 @@ fn choose(
 }
 pub enum Msg {
     Action(String, String, String),
-    Result(u64, usize, bool, Option<u64>),
+    Result(u64, Track, usize, bool, Option<u64>),
+    Notice(String),
     Feed(R<Feed>),
     Exit,
 }
@@ -229,20 +304,207 @@ pub struct Bridge {
     pub tx: Sender<Msg>,
     pub view: Arc<Mutex<Value>>,
 }
+#[derive(Default)]
+struct Lane {
+    nodes: Vec<Node>,
+    current: Option<usize>,
+    pin: Option<usize>,
+    switched: u64,
+    inflight: HashSet<usize>,
+    pending: VecDeque<usize>,
+    trend: VecDeque<(u64, Option<u64>)>,
+    connections: Option<usize>,
+    verify: bool,
+    outage: Option<u64>,
+}
+impl Lane {
+    fn reset(&mut self, running: bool, t: u64) {
+        let pin = self.pin;
+        let current = self.current.filter(|_| running);
+        let mut nodes = std::mem::take(&mut self.nodes);
+        for n in &mut nodes {
+            n.reset_samples();
+        }
+        *self = Self {
+            nodes,
+            pin,
+            current,
+            switched: t,
+            ..Self::default()
+        };
+        if running {
+            self.scan()
+        }
+    }
+    fn scan(&mut self) {
+        self.pending = (0..self.nodes.len())
+            .filter(|i| !self.inflight.contains(i))
+            .collect();
+        if let Some(i) = self.current.filter(|i| !self.inflight.contains(i)) {
+            self.pending.retain(|&j| j != i);
+            self.pending.push_front(i);
+        }
+    }
+    fn live(&self, t: u64) -> bool {
+        !self.verify && self.current.is_some_and(|i| self.nodes[i].good(t))
+    }
+    fn snapshot(&self, t: u64) -> Value {
+        json!({"nodes":self.nodes,"current":self.current,"pin":self.pin,
+            "inflight":self.inflight.len(),"pending":self.pending.len(),"connections":self.connections,
+            "verifying":self.verify,"trend":self.trend,"ready":self.live(t) && self.nodes[self.current.unwrap()].ready(t)})
+    }
+    fn record(
+        &mut self,
+        track: Track,
+        i: usize,
+        reach: bool,
+        ms: Option<u64>,
+        t: u64,
+    ) -> Option<String> {
+        if !self.inflight.remove(&i) {
+            return None;
+        }
+        let n = &mut self.nodes[i];
+        let old = n.delay;
+        n.record(reach, ms, t);
+        if self.current != Some(i) {
+            return None;
+        }
+        self.trend.push_back((t, ms));
+        if self.trend.len() > 60 {
+            self.trend.pop_front();
+        }
+        let verify = std::mem::take(&mut self.verify);
+        let id = format!("{} · #{}", track.label(), i + 1);
+        if ms.is_some() {
+            return self.outage.take().map(|start| {
+                format!(
+                    "{id} 又能连上了。从第一次没连上到现在过了 {} 秒。",
+                    t.saturating_sub(start)
+                )
+            });
+        }
+        self.outage.get_or_insert(t);
+        if verify || n.fail == 3 {
+            n.quarantine = t + 90;
+            let why = if verify {
+                "换过去后没连上"
+            } else {
+                "连续 3 次没连上"
+            };
+            return Some(format!("{id} {why}，先跳过它，正在找其他节点。"));
+        }
+        if n.fail != 1 {
+            return None;
+        }
+        let why = if reach {
+            "其他网站能打开，但这次没连上 ChatGPT"
+        } else {
+            "两个测试网站都没连上"
+        };
+        let last = old.map_or(String::new(), |d| format!("上次用时 {d} 毫秒。"));
+        Some(format!("{id} {why}，正在重试。{last}"))
+    }
+    fn select(
+        &mut self,
+        api: &core::Api,
+        track: Track,
+        t: u64,
+        owned: bool,
+        device: bool,
+    ) -> R<Option<String>> {
+        let next = choose(
+            &self.nodes,
+            self.current,
+            self.pin,
+            t,
+            self.switched,
+            owned && self.connections != Some(0),
+        );
+        if next == self.current {
+            return Ok(None);
+        }
+        let msg = if let Some(i) = next {
+            api.select(track, &format!("N{i}"))?;
+            format!(
+                "选了 #{}，得分 {}，正在重新检查。",
+                i + 1,
+                self.nodes[i].score
+            )
+        } else {
+            if device {
+                api.select(track, "REJECT")?;
+            }
+            "暂时没有能用的节点，正在继续找。".into()
+        };
+        self.changed_node(next, t);
+        Ok(Some(format!("{} · {msg}", track.label())))
+    }
+    fn changed_node(&mut self, next: Option<usize>, t: u64) {
+        self.outage = None;
+        self.trend.clear();
+        self.current = next;
+        self.switched = t;
+        self.verify = next.is_some();
+        if let Some(i) = next {
+            self.trend.push_back((t, self.nodes[i].delay));
+        }
+    }
+    fn warning(&self) -> bool {
+        self.current.is_none_or(|i| self.nodes[i].fail > 0)
+    }
+    fn due(&self, t: u64, saver: bool) -> VecDeque<usize> {
+        let mut order: Vec<_> = (0..self.nodes.len()).collect();
+        order.sort_by_key(|&i| {
+            std::cmp::Reverse((self.nodes[i].delay.is_some(), self.nodes[i].score))
+        });
+        let mut due = vec![];
+        let mut backup = 0;
+        let warning = self.warning();
+        for i in order {
+            let n = &self.nodes[i];
+            let current = Some(i) == self.current;
+            let rank = if Some(i) == self.pin { 0 } else { backup };
+            if !current {
+                backup += 1;
+            }
+            if self.inflight.contains(&i) {
+                continue;
+            }
+            if current && self.verify {
+                due.push(i);
+                continue;
+            }
+            if n.quarantine > t && self.current.is_some() {
+                continue;
+            }
+            if !self.pending.is_empty() && !(current || Some(i) == self.pin || warning && rank < 3)
+            {
+                continue;
+            }
+            let freq = interval(current, warning, rank, saver, n.fail > 0);
+            let freq = if self.current.is_none() {
+                freq.min(30)
+            } else {
+                freq
+            };
+            if n.last != 0 && t.saturating_sub(n.last) >= freq {
+                due.push(i)
+            }
+        }
+        due.sort_by_key(|&i| (Some(i) != self.current, self.nodes[i].last));
+        due.into()
+    }
+}
 struct Guard {
     db: Store,
     k: Option<Kernel>,
     tx: Sender<Msg>,
     view: Arc<Mutex<Value>>,
-    nodes: Vec<Node>,
+    lanes: [Lane; 2],
     cfg: Vec<Value>,
-    current: Option<usize>,
-    pin: Option<usize>,
-    switched: u64,
     owned: bool,
     epoch: u64,
-    inflight: HashSet<usize>,
-    pending: VecDeque<usize>,
     upstream: Option<win::Original>,
     codex: bool,
     until: u64,
@@ -251,17 +513,17 @@ struct Guard {
     busy: bool,
     queue: VecDeque<(String, String)>,
     error: String,
-    trend: VecDeque<(u64, Option<u64>)>,
     blocked: bool,
-    connections: Option<usize>,
     checked: u64,
     saver: bool,
     last_save: u64,
     last_tick: u64,
     route: Option<std::net::IpAddr>,
     route_checked: u64,
-    verify: bool,
-    outage: Option<u64>,
+    staged: Option<Vec<Feed>>,
+    automatic: bool,
+    deferred: bool,
+    turn: usize,
 }
 impl Guard {
     fn new(tx: Sender<Msg>, view: Arc<Mutex<Value>>) -> Self {
@@ -272,15 +534,10 @@ impl Guard {
             k: None,
             tx,
             view,
-            nodes: vec![],
+            lanes: Default::default(),
             cfg: vec![],
-            current: None,
-            pin: None,
-            switched: 0,
             owned: false,
             epoch: 0,
-            inflight: HashSet::new(),
-            pending: VecDeque::new(),
             upstream: None,
             codex: false,
             until: 0,
@@ -290,16 +547,16 @@ impl Guard {
             queue: VecDeque::new(),
             blocked: !error.is_empty(),
             error,
-            trend: VecDeque::new(),
-            connections: None,
             checked: 0,
             saver: false,
             last_save: now(),
             last_tick: 0,
             route: None,
             route_checked: 0,
-            verify: false,
-            outage: None,
+            staged: None,
+            automatic: false,
+            deferred: false,
+            turn: 0,
         };
         g.rebuild();
         g
@@ -323,7 +580,7 @@ impl Guard {
             .and_then(|bytes| win::crypt(&bytes, false).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        self.nodes.clear();
+        self.lanes = Default::default();
         self.cfg = sub::merge(&self.db.feeds);
         for (i, n) in self.cfg.iter_mut().enumerate() {
             let source = self
@@ -334,28 +591,36 @@ impl Guard {
                 .map(|f| f.label.clone())
                 .unwrap_or_default();
             let key = json!([source, n["type"], n["server"], n["port"], n["name"]]).to_string();
-            let quality = stats
-                .get(&key)
-                .filter(|q| now().saturating_sub(q.updated) < 30 * 86400)
-                .cloned()
-                .unwrap_or_default();
-            self.nodes.push(Node {
-                name: n["name"].as_str().unwrap_or("节点").into(),
-                proto: n["type"].as_str().unwrap_or("").into(),
-                source,
-                key,
-                quality,
-                ..Default::default()
-            });
+            for track in Track::ALL {
+                // Keep the v0.2 key for Codex, never seed daily scores from it.
+                let key = if track == Track::Codex {
+                    key.clone()
+                } else {
+                    format!("daily:{key}")
+                };
+                let quality = stats
+                    .get(&key)
+                    .filter(|q| now().saturating_sub(q.updated) < 30 * 86400)
+                    .cloned()
+                    .unwrap_or_default();
+                self.lanes[track as usize].nodes.push(Node {
+                    name: n["name"].as_str().unwrap_or("节点").into(),
+                    proto: n["type"].as_str().unwrap_or("").into(),
+                    source: source.clone(),
+                    key,
+                    quality,
+                    ..Default::default()
+                });
+            }
             n["name"] = json!(format!("N{i}"));
         }
-        self.pin = None;
     }
     fn save_quality(&mut self) {
         self.last_save = now();
         let stats: HashMap<_, _> = self
-            .nodes
+            .lanes
             .iter()
+            .flat_map(|l| l.nodes.iter())
             .filter(|n| n.quality.checks > 0)
             .map(|n| (&n.key, &n.quality))
             .collect();
@@ -368,15 +633,18 @@ impl Guard {
     fn publish(&self) {
         let t = now();
         *self.view.lock().unwrap() = json!({"codex":self.codex,"remaining":if self.codex{0}else{self.until.saturating_sub(t)},"running":self.k.is_some(),"take":self.db.take,"owned":self.owned,"paused":self.db.paused,
- "saver":self.saver,"verifying":self.verify,"ready": !self.verify && self.current.is_some_and(|i| self.nodes[i].ready(t)),"connections":self.connections,"core":core::path().is_some(),"busy":self.busy,"startup":win::startup(),"nodes":self.nodes,"current":self.current,"pin":self.pin,"history":self.db.history,"error":self.error,"trend":self.trend,"inflight":self.inflight.len(),"pending":self.pending.len(),
+ "saver":self.saver,"routing":self.db.routing,"core":core::path().is_some(),"busy":self.busy,"deferred":self.deferred,"startup":win::startup(),"history":self.db.history,"error":self.error,
+ "lanes":{"codex":self.lanes[0].snapshot(t),"daily":self.db.routing.device().then(||self.lanes[1].snapshot(t))},
  "feeds":self.db.feeds.iter().map(|f|json!({"label":f.label,"kind":f.kind,"count":f.nodes.len(),"skipped":f.skipped,"updated":f.updated})).collect::<Vec<_>>()});
     }
     fn release(&mut self) -> R<()> {
         if self.owned {
             win::restore()?;
             self.owned = false;
-            self.connections = None;
-            self.log("已释放 Windows 系统代理")
+            for l in &mut self.lanes {
+                l.connections = None;
+            }
+            self.log("已换回原来的网络。")
         }
         Ok(())
     }
@@ -385,34 +653,58 @@ impl Guard {
         if self.k.take().is_some() {
             self.save_quality();
             self.epoch += 1;
-            self.verify = false;
-            self.outage = None;
             self.last_tick = 0;
-            self.inflight.clear();
-            self.pending.clear();
-            self.current = None;
-            self.trend.clear();
-            self.connections = None;
-            for n in &mut self.nodes {
-                n.reset_samples();
+            self.route_checked = 0;
+            self.checked = 0;
+            for l in &mut self.lanes {
+                l.reset(false, 0);
             }
-            self.log("检测已停止，内核已退出");
+            self.log("已停止测速，代理组件已关闭。");
         }
         Ok(())
     }
     fn apply_feeds(&mut self, feeds: Vec<Feed>) -> R<()> {
         let changed = sub::merge(&feeds) != sub::merge(&self.db.feeds);
+        if changed {
+            self.stop()?;
+        }
         let old = std::mem::replace(&mut self.db.feeds, feeds);
         if let Err(e) = self.db.save() {
             self.db.feeds = old;
             return Err(e);
         }
         if changed {
-            self.stop()?;
             self.rebuild();
             self.save_quality();
             self.retry = 0
         }
+        Ok(())
+    }
+    fn set_routing(&mut self, mut routing: Routing) -> R<()> {
+        routing.validate()?;
+        if routing == self.db.routing {
+            return Ok(());
+        }
+        let scope_changed = self.db.routing.scope != routing.scope;
+        self.stop()?;
+        let old = std::mem::replace(&mut self.db.routing, routing);
+        let take = self.db.take;
+        if scope_changed {
+            self.db.take = false;
+        }
+        if let Err(e) = self.db.save() {
+            self.db.routing = old;
+            self.db.take = take;
+            return Err(e);
+        }
+        self.retry = 0;
+        self.until = 0;
+        self.refresh = Refresh::default();
+        self.log(if scope_changed {
+            "管理范围已更改。现在只测速，想用新范围请重新开启网络管理。"
+        } else {
+            "已保存上网规则，新的连接会按新规则走。"
+        });
         Ok(())
     }
     fn fetch_next(&mut self) {
@@ -420,15 +712,17 @@ impl Guard {
             self.busy = true;
             let tx = self.tx.clone();
             let replacing = self.db.feeds.iter().any(|f| f.url == url);
+            let routing = self.db.routing.clone();
             thread::spawn(move || {
-                let result = sub::fetch(&url, label).and_then(|f| {
+                let result = sub::fetch(&url, label, routing.device()).and_then(|f| {
                     let mut nodes = f.nodes.clone();
                     for (i, n) in nodes.iter_mut().enumerate() {
                         n["name"] = json!(format!("N{i}"))
                     }
                     Kernel::validate(
-                        core::config(nodes, None, "codex.exe"),
+                        core::config(nodes, None, "codex.exe", &routing),
                         if replacing { f.nodes.len() } else { 0 },
+                        routing.device(),
                     )?;
                     Ok(f)
                 });
@@ -438,13 +732,23 @@ impl Guard {
             self.busy = false
         }
     }
-    fn update(&mut self, index: Option<usize>) {
+    fn update(&mut self, index: Option<usize>, automatic: bool) {
+        self.automatic = automatic;
         for (i, f) in self.db.feeds.iter().enumerate() {
             if index.is_none_or(|x| x == i) {
                 self.queue.push_back((f.url.clone(), f.label.clone()))
             }
         }
         self.fetch_next()
+    }
+    fn finish_batch(&mut self) -> R<()> {
+        let Some(feeds) = self.staged.take() else {
+            return Ok(());
+        };
+        self.deferred = false;
+        self.apply_feeds(feeds)?;
+        self.log("已检查并保存订阅。");
+        Ok(())
     }
     fn apply(&mut self, msg: Msg) -> R<()> {
         if self.blocked {
@@ -453,11 +757,53 @@ impl Guard {
         match msg {
             Msg::Action(op, a, b) => {
                 let i = a.parse::<usize>().ok();
-                if self.busy && matches!(op.as_str(), "add" | "remove" | "update") {
-                    return Err("订阅正在更新".into());
+                if self.busy
+                    && matches!(
+                        op.as_str(),
+                        "add" | "remove" | "update" | "scope" | "policy" | "rule" | "unrule"
+                    )
+                {
+                    return Err("正在更新订阅，请等一下再试。".into());
                 }
                 self.error.clear();
+                if self.deferred && matches!(op.as_str(), "add" | "remove" | "update") {
+                    self.staged = None;
+                    self.deferred = false;
+                }
                 match op.as_str() {
+                    "scope" | "policy" | "rule" | "unrule" => {
+                        let mut r = self.db.routing.clone();
+                        if op != "scope" && !r.device() {
+                            return Err("请先把管理范围改成整台电脑。".into());
+                        }
+                        match op.as_str() {
+                            "scope" => {
+                                r.scope = match a.as_str() {
+                                    "codex" => Scope::Codex,
+                                    "device" => Scope::Device,
+                                    _ => return Err("请选择管理范围。".into()),
+                                }
+                            }
+                            "policy" => {
+                                r.policy = match a.as_str() {
+                                    "smart" => Policy::Smart,
+                                    "direct" => Policy::Direct,
+                                    "proxy" => Policy::Proxy,
+                                    _ => return Err("请选择默认上网方式。".into()),
+                                }
+                            }
+                            "rule" => {
+                                r.add(serde_json::from_str(&a).map_err(|_| "请检查规则内容。")?)?
+                            }
+                            _ => {
+                                r.rules.remove(
+                                    i.filter(|&j| j < r.rules.len())
+                                        .ok_or("这条规则已经不在了。")?,
+                                );
+                            }
+                        }
+                        self.set_routing(r)?;
+                    }
                     "add" => {
                         if self.db.feeds.len() >= 10 {
                             return Err("最多保存 10 个订阅".into());
@@ -473,12 +819,18 @@ impl Guard {
                             .iter()
                             .any(|f| f.url == url || f.label == label)
                         {
-                            return Err("名称或订阅已存在".into());
+                            return Err("这个名称或链接已经用过了，请检查订阅列表。".into());
                         }
+                        self.automatic = false;
                         self.queue.push_back((url, label));
                         self.fetch_next()
                     }
-                    "update" => self.update(i),
+                    "update" => {
+                        if !a.is_empty() && i.is_none_or(|j| j >= self.db.feeds.len()) {
+                            return Err("找不到这条订阅。".into());
+                        }
+                        self.update(i, false)
+                    }
                     "remove" => {
                         let mut feeds = self.db.feeds.clone();
                         feeds.remove(i.filter(|&i| i < feeds.len()).ok_or("订阅不存在")?);
@@ -487,7 +839,11 @@ impl Guard {
                     }
                     "startup" => {
                         win::autostart(a == "true")?;
-                        self.log("已更新登录启动设置")
+                        self.log(if a == "true" {
+                            "以后登录 Windows 时会自动打开 Guardian。"
+                        } else {
+                            "以后登录 Windows 时不再自动打开 Guardian。"
+                        })
                     }
                     "pause" => {
                         self.db.paused = !self.db.paused;
@@ -497,7 +853,7 @@ impl Guard {
                         self.log(if self.db.paused {
                             "守护已暂停"
                         } else {
-                            "已恢复自动守护"
+                            "已继续守护。"
                         })
                     }
                     "take" => {
@@ -510,99 +866,89 @@ impl Guard {
                         self.db.take = enable;
                         self.retry = 0;
                         self.log(if enable {
-                            "已授权接管，等待健康线路"
+                            "已允许管理网络，等找到能用的节点再切换。"
                         } else {
-                            "已切回观察模式"
+                            "现在只测速，不改变网络。"
                         })
                     }
-                    "scan" => {
-                        if self.k.is_none() {
-                            return Err("请先启动 Codex、导入订阅并恢复守护".into());
+                    "scan" | "pin" => {
+                        let track = match b.as_str() {
+                            "daily" if self.db.routing.device() => Track::Daily,
+                            "codex" | "" => Track::Codex,
+                            _ => return Err("这条线路现在不能用，请检查管理范围。".into()),
+                        };
+                        let lane = &mut self.lanes[track as usize];
+                        if op == "scan" {
+                            if self.k.is_none() {
+                                return Err("还没开始测速，请先检查订阅和守护状态。".into());
+                            }
+                            lane.scan();
+                            return Ok(());
                         }
-                        self.pending = (0..self.nodes.len())
-                            .filter(|i| !self.inflight.contains(i))
-                            .collect();
-                    }
-                    "pin" => {
                         if let Some(i) = i {
-                            if !self.nodes.get(i).is_some_and(|n| n.good(now())) {
-                                return Err("请先确认此节点近期检测成功".into());
+                            if !lane.nodes.get(i).is_some_and(|n| n.good(now())) {
+                                return Err("这个节点最近还没测通，请先测一次。".into());
                             }
                         }
-                        self.pin = i;
-                        self.log(if i.is_some() {
-                            "已锁定首选节点，失效时允许回退"
+                        lane.pin = i;
+                        self.log(if let Some(i) = i {
+                            format!("{} · 优先用 #{}，连不上时会换一个。", track.label(), i + 1)
                         } else {
-                            "已解除锁定"
+                            format!("{} · 已改回自动选节点。", track.label())
                         })
                     }
                     "clear" => {
                         self.db.history.clear();
                         self.db.save()?;
                     }
-                    _ => return Err("未知操作".into()),
+                    _ => return Err("没能完成这个操作，请重新打开浮窗。".into()),
                 }
             }
-            Msg::Result(epoch, i, reach, ms) => {
+            Msg::Notice(e) => return Err(e),
+            Msg::Result(epoch, track, i, reach, ms) => {
                 if self.epoch == epoch {
-                    self.inflight.remove(&i);
-                    let old_ms = self.nodes[i].delay;
-                    self.nodes[i].record(reach, ms, now());
-                    if self.current == Some(i) {
-                        let verify = std::mem::take(&mut self.verify);
-                        if ms.is_none() {
-                            self.outage.get_or_insert_with(now);
-                            if self.nodes[i].fail == 1 {
-                                let previous =
-                                    old_ms.map_or("未知".into(), |v| format!("{v} ms"));
-                                let reason = if reach {
-                                    "辅助站可达，目标站未通过"
-                                } else {
-                                    "目标站和辅助站均未通过"
-                                };
-                                self.log(format!("#{} 预警：{reason}，上次 {previous}", i + 1));
-                            }
-                            if verify || self.nodes[i].fail == 3 {
-                                self.nodes[i].quarantine = now() + 90;
-                                let cause = if verify {
-                                    "切换复测未通过"
-                                } else {
-                                    "连续失败 3 次"
-                                };
-                                self.log(format!("#{} {cause}，暂时隔离并寻找备用线路", i + 1));
-                            }
-                        } else if let Some(start) = self.outage.take() {
-                            self.log(format!(
-                                "#{} 目标站探测恢复，耗时 {} 秒",
-                                i + 1,
-                                now().saturating_sub(start)
-                            ));
-                        }
-                        self.trend.push_back((now(), ms));
-                        if self.trend.len() > 60 {
-                            self.trend.pop_front();
-                        }
+                    if let Some(msg) = self.lanes[track as usize].record(track, i, reach, ms, now())
+                    {
+                        self.log(msg);
                     }
                 }
             }
             Msg::Feed(result) => {
-                let r = result.and_then(|feed| {
-                    let mut list = self.db.feeds.clone();
+                let r = result.map(|feed| {
+                    let list = self.staged.get_or_insert_with(|| self.db.feeds.clone());
                     if let Some(f) = list.iter_mut().find(|f| f.url == feed.url) {
                         *f = feed
                     } else {
                         list.push(feed)
                     }
-                    self.apply_feeds(list)?;
-                    self.log("订阅已通过内核校验并保存");
-                    Ok(())
                 });
                 self.fetch_next();
+                if !self.busy {
+                    if self.automatic
+                        && self.active_connections()
+                        && self
+                            .staged
+                            .as_ref()
+                            .is_some_and(|list| sub::merge(list) != sub::merge(&self.db.feeds))
+                    {
+                        self.deferred = true;
+                        self.log("新节点已下载。还有连接在用，等空闲再换。");
+                    } else {
+                        self.finish_batch()?;
+                    }
+                }
                 r?;
             }
             Msg::Exit => {}
         }
         Ok(())
+    }
+    fn active_connections(&self) -> bool {
+        self.owned
+            && self
+                .lanes
+                .iter()
+                .any(|l| l.current.is_some() && l.connections != Some(0))
     }
     fn tick(&mut self) -> R<()> {
         if self.blocked {
@@ -613,21 +959,26 @@ impl Guard {
         if self.codex {
             self.until = t + 60
         }
-        if self.db.paused || self.nodes.is_empty() || t >= self.until {
+        let device = self.db.routing.device();
+        let count = if device { 2 } else { 1 };
+        if self.deferred && !self.active_connections() {
+            self.finish_batch()?;
+        }
+        if self.db.paused || self.cfg.is_empty() || (!device && t >= self.until) {
             return self.stop();
         }
         if self.owned && !win::Original::read()?.owned() {
             self.db.take = false;
             self.owned = false;
             win::restore()?;
-            self.log("其他程序更改了系统代理，已取消接管");
+            self.log("其他程序改了网络设置，Guardian 已停止管理。");
             self.stop()?;
-            return Err("系统代理已被其他程序修改，不会争抢设置".into());
+            return Err("请关闭其他代理软件，再重新开启网络管理。".into());
         }
         if self.k.as_mut().is_some_and(|k| !k.alive()) {
             self.stop()?;
             self.retry = t + 5;
-            return Err("内核异常退出，将自动重试".into());
+            return Err("代理组件意外关闭了，5 秒后再试。".into());
         }
         if self.k.is_none() {
             if t < self.retry {
@@ -640,11 +991,18 @@ impl Guard {
                 self.cfg.clone(),
                 up,
                 "codex.exe",
+                &self.db.routing,
             ))?);
             self.upstream = Some(orig);
-            self.pending = (0..self.nodes.len()).collect();
+            for l in &mut self.lanes[..count] {
+                l.scan();
+            }
             self.error.clear();
-            self.log("检测到 Codex，开始分批测速");
+            self.log(if device {
+                "正在分别为日常上网和 Codex 测速。"
+            } else {
+                "Codex 已打开，正在逐个检查节点。"
+            });
         }
         let resumed = self.last_tick != 0 && t.saturating_sub(self.last_tick) > 25;
         self.last_tick = t;
@@ -654,19 +1012,10 @@ impl Guard {
             if resumed || (self.route_checked != 0 && route != self.route) {
                 // Ignore late replies from the old network, even for the same node id.
                 self.epoch += 1;
-                self.inflight.clear();
-                self.pending = (0..self.nodes.len()).collect();
-                self.outage = None;
-                for n in &mut self.nodes {
-                    n.reset_samples();
+                for l in &mut self.lanes[..count] {
+                    l.reset(true, t);
                 }
-                if let Some(i) = self.current {
-                    self.pending.retain(|&j| j != i);
-                    self.pending.push_front(i);
-                }
-                self.trend.clear();
-                self.switched = t;
-                self.log("检测到运行间隔或本地出口地址变化，重新评估线路");
+                self.log("电脑刚唤醒或换了网络，正在重新测速。");
             }
             self.route_checked = t;
             self.route = route;
@@ -674,144 +1023,110 @@ impl Guard {
         if t.saturating_sub(self.last_save) >= 180 {
             self.save_quality();
         }
+        let api = self.k.as_ref().unwrap().api.clone();
         if self.owned && t >= self.checked + 5 {
-            self.connections = self.k.as_ref().unwrap().api.connections();
             self.checked = t;
-            if self.connections.is_none() {
+            if let Some(counts) = api.connections() {
+                for (l, n) in self.lanes.iter_mut().zip(counts) {
+                    l.connections = Some(n);
+                }
+            } else {
                 self.stop()?;
                 self.retry = t + 5;
-                return Err("无法确认内核状态，已回退原网络".into());
+                return Err("代理组件没有回应，已换回原来的网络，5 秒后再试。".into());
             }
         }
-        let active = self.owned && self.connections != Some(0);
-        let next = choose(
-            &self.nodes,
-            self.current,
-            self.pin,
-            t,
-            self.switched,
-            active,
-        );
-        if next != self.current {
-            self.trend.clear();
-            self.verify = false;
-            if let Some(i) = next {
-                self.k.as_ref().unwrap().api.select(&format!("N{i}"))?;
-                self.switched = t;
-                self.verify = true;
-                self.log(format!(
-                    "已选择线路 #{}，评分 {}",
-                    i + 1,
-                    self.nodes[i].score
-                ));
-                self.trend.push_back((t, self.nodes[i].delay));
-            } else {
-                self.release()?;
-                self.log("无健康候选线路，已回退原网络")
-            }
-            self.current = next;
-        }
-        if !self.verify && self.current.is_some_and(|i| self.nodes[i].good(t)) {
-            self.refresh = Refresh::default();
-            if self.db.take && !self.owned {
-                let orig = self.upstream.as_ref().unwrap();
-                if win::Original::read()? != *orig {
+        for &track in &Track::ALL[..count] {
+            match self.lanes[track as usize].select(&api, track, t, self.owned, device) {
+                Ok(Some(msg)) => self.log(msg),
+                Ok(None) => {}
+                Err(e) => {
                     self.stop()?;
-                    self.retry = 0;
-                    return Ok(());
-                }
-                if let Err(e) = orig.take() {
-                    self.db.take = false;
-                    self.db.save()?;
+                    self.retry = t + 5;
                     return Err(e);
                 }
-                self.owned = true;
-                self.log("系统代理已接管，按进程分流");
             }
         }
-        if self.current.is_none() && self.refresh.due(&self.nodes, t, self.busy) {
+        let lanes = &self.lanes[..count];
+        if lanes.iter().all(|l| l.current.is_none()) {
+            self.release()?;
+        }
+        if self.lanes[..count].iter().all(|l| l.live(t)) {
+            self.refresh = Refresh::default();
+        }
+        // Never send ordinary web traffic into a still-empty Daily group.
+        if self.db.take && !self.owned && self.lanes[count - 1].live(t) {
+            let orig = self.upstream.as_ref().unwrap();
+            if win::Original::read()? != *orig {
+                self.stop()?;
+                self.retry = 0;
+                return Ok(());
+            }
+            if let Err(e) = orig.take() {
+                self.db.take = false;
+                self.db.save()?;
+                return Err(e);
+            }
+            self.owned = true;
+            self.checked = 0;
+            self.log(if device {
+                "已开始管理整台电脑上使用系统代理的应用。"
+            } else {
+                "Guardian 已开始为 Codex 管理网络。"
+            });
+        }
+        if self.lanes[..count].iter().any(|l| {
+            l.current.is_none() && self.refresh.due(&l.nodes, t, self.busy || self.deferred)
+        }) {
             self.refresh.schedule(t, self.route.is_some());
             if self.route.is_none() {
                 if self
                     .db
                     .history
                     .front()
-                    .is_none_or(|(_, s)| !s.contains("本地路由"))
+                    .is_none_or(|(_, s)| !s.contains("电脑似乎没联网"))
                 {
-                    self.log("未检测到本地路由，暂缓刷新订阅");
+                    self.log("电脑似乎没联网，稍后再更新订阅。");
                 }
             } else {
-                self.log("全部节点连续三次失败，重新拉取订阅");
-                self.update(None);
+                self.log("有一条线路的所有节点都连续 3 次没连上，正在更新订阅。");
+                self.update(None, true);
             }
         }
-        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
-        order.sort_by_key(|&i| {
-            std::cmp::Reverse((self.nodes[i].delay.is_some(), self.nodes[i].score))
-        });
-        let mut due = vec![];
-        let warning = self.current.is_some_and(|i| self.nodes[i].fail > 0);
-        let mut backup = 0;
-        let mut priority = HashSet::new();
-        for i in order {
-            let n = &self.nodes[i];
-            let current = Some(i) == self.current;
-            let rank = if Some(i) == self.pin { 0 } else { backup };
-            let freq = interval(current, warning, rank, self.saver, n.fail > 0);
-            if current || Some(i) == self.pin || (warning && rank < 3) {
-                priority.insert(i);
-            }
-            if !current {
-                backup += 1;
-            }
-            if current && self.verify {
-                due.push(i);
-                continue;
-            }
-            if self.current.is_some() && n.quarantine > t {
-                continue;
-            }
-            if n.last > 0
-                && t.saturating_sub(n.last)
-                    >= if self.current.is_none() {
-                        freq.min(30)
-                    } else {
-                        freq
-                    }
-            {
-                due.push(i)
-            }
+        let lanes = &mut self.lanes[..count];
+        let limit = if self.saver && !lanes.iter().any(Lane::warning) {
+            3
+        } else {
+            6
+        };
+        let active: usize = lanes.iter().map(|l| l.inflight.len()).sum();
+        if active >= limit {
+            return Ok(());
         }
-        due.sort_by_key(|&i| (Some(i) != self.current, self.nodes[i].last));
-        // Give previously untested nodes a turn even when existing probes time out.
-        if !self.pending.is_empty() {
-            due.retain(|i| priority.contains(i))
-        }
-        while self.inflight.len()
-            < if self.saver && !warning && self.current.is_some() {
-                3
-            } else {
-                6
-            }
-        {
-            let Some(i) = due
-                .iter()
-                .copied()
-                .find(|i| !self.inflight.contains(i))
-                .or_else(|| self.pending.pop_front())
-            else {
+        let mut due: Vec<_> = lanes.iter().map(|l| l.due(t, self.saver)).collect();
+        for _ in active..limit {
+            let Some((j, i)) = (0..count).find_map(|offset| {
+                let j = (self.turn + offset) % count;
+                let i = due[j]
+                    .pop_front()
+                    .or_else(|| lanes[j].pending.pop_front())?;
+                Some((j, i))
+            }) else {
                 break;
             };
-            if !self.inflight.insert(i) {
+            self.turn = (j + 1) % count;
+            let lane = &mut lanes[j];
+            if !lane.inflight.insert(i) {
                 continue;
             }
-            self.pending.retain(|&x| x != i);
-            let api = self.k.as_ref().unwrap().api.clone();
+            lane.pending.retain(|&x| x != i);
+            let track = Track::ALL[j];
+            let api = api.clone();
             let tx = self.tx.clone();
             let epoch = self.epoch;
             thread::spawn(move || {
-                let (ok, ms) = api.probe(&format!("N{i}"));
-                let _ = tx.send(Msg::Result(epoch, i, ok, ms));
+                let (ok, ms) = api.probe(track, &format!("N{i}"));
+                let _ = tx.send(Msg::Result(epoch, track, i, ok, ms));
             });
         }
         Ok(())
@@ -879,6 +1194,64 @@ mod tests {
     fn legacy_feed_matches_refresh_url() {
         let db = Store::decode(br#"{"feeds":[{"url":"https://EXAMPLE.org:443/sub?q=a%2Fb#title","label":"demo","kind":"URI","nodes":[],"skipped":0,"updated":0}],"paused":false,"take":false,"history":[]}"#).unwrap();
         assert_eq!(db.feeds[0].url, "https://example.org/sub?q=a%2Fb");
+        assert_eq!(db.routing.scope, Scope::Codex);
+        assert_eq!(Store::default().routing.scope, Scope::Device);
+    }
+    #[test]
+    fn old_records_are_readable_and_stable_after_another_restart() {
+        let cases = [
+            (
+                "#1 预警：辅助站可达，目标站未通过，上次 82 ms",
+                "其他网站能打开，但这次没连上 ChatGPT，正在重试。上次用时 82 毫秒。",
+            ),
+            (
+                "#1 预警：目标站和辅助站均未通过，上次 82 ms",
+                "两个测试网站都没连上，正在重试。上次用时 82 毫秒。",
+            ),
+            (
+                "#1 目标站探测恢复，耗时 8 秒",
+                "又能连上了。从第一次没连上到现在过了 8 秒。",
+            ),
+            (
+                "#1 连续失败 3 次，暂时隔离并寻找备用线路",
+                "连续 3 次没连上，先跳过它，正在找其他节点。",
+            ),
+            (
+                "#1 切换复测未通过，暂时隔离并寻找备用线路",
+                "换过去后没连上，先跳过它，正在找其他节点。",
+            ),
+        ];
+        let saved = json!({"feeds":[],"paused":false,"take":false,"history":cases.map(|(text,_)|(42,text))});
+        let db = Store::decode(saved.to_string().as_bytes()).unwrap();
+        for ((timestamp, text), (_, expected)) in db.history.iter().zip(cases) {
+            assert_eq!(*timestamp, 42);
+            assert_eq!(text, &format!("Codex · #1 {expected}"));
+        }
+        let again = Store::decode(&serde_json::to_vec(&db).unwrap()).unwrap();
+        assert_eq!(again.history, db.history);
+    }
+    #[test]
+    fn a_new_node_does_not_inherit_the_last_outage() {
+        let mut lane = Lane {
+            nodes: vec![Node::default(), Node::default()],
+            current: Some(0),
+            ..Default::default()
+        };
+        lane.inflight.insert(0);
+        assert!(lane
+            .record(Track::Codex, 0, false, None, 10)
+            .unwrap()
+            .contains("正在重试"));
+        lane.changed_node(Some(1), 12);
+        lane.inflight.insert(1);
+        assert_eq!(lane.record(Track::Codex, 1, true, Some(55), 15), None);
+        lane.inflight.insert(1);
+        lane.record(Track::Codex, 1, false, None, 20);
+        lane.inflight.insert(1);
+        assert!(lane
+            .record(Track::Codex, 1, true, Some(72), 28)
+            .unwrap()
+            .ends_with("过了 8 秒。"));
     }
     #[test]
     fn refresh_waits_for_all_nodes_and_backs_off() {

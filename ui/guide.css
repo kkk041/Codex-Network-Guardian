@@ -1,0 +1,280 @@
+:root {
+  color-scheme: dark;
+  font:
+    14px/1.75 "Segoe UI Variable Text",
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    sans-serif;
+  --paper: #191c20;
+  --text: #f4f6f8;
+  --quiet: #a8b0ba;
+  --mint: #84f1c7;
+  --line: #ffffff17;
+  color: var(--text);
+  background: var(--paper);
+}
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: #535960 transparent;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+}
+aside {
+  background: #15181b;
+  border-right: 1px solid var(--line);
+  padding: 24px 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+h1,
+h2,
+h3,
+p,
+ol {
+  margin: 0;
+}
+header,
+.search,
+nav button,
+.results {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header {
+  padding-left: 9px;
+}
+h1 {
+  font-size: 17px;
+}
+svg {
+  height: 17px;
+  width: 17px;
+  stroke-width: 1.8;
+  flex: none;
+  vertical-align: -3px;
+}
+i {
+  display: inline-flex;
+  color: var(--mint);
+  vertical-align: -3px;
+}
+header svg {
+  height: 22px;
+  width: 22px;
+}
+button,
+select,
+input {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  min-width: 0;
+}
+button,
+select {
+  cursor: pointer;
+}
+.search,
+select {
+  background: #ffffff08;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+.search i,
+small {
+  color: var(--quiet);
+}
+input {
+  width: 100%;
+  outline: none;
+}
+input::placeholder {
+  color: var(--quiet);
+}
+button:focus-visible,
+select:focus-visible,
+.search:focus-within {
+  outline: 1px solid var(--mint);
+  outline-offset: -1px;
+}
+nav {
+  overflow: auto;
+}
+nav button {
+  width: 100%;
+  color: #c1c7ce;
+  padding: 9px 10px;
+  border-radius: 6px;
+  text-align: left;
+  margin-bottom: 2px;
+}
+nav button:hover {
+  background: #ffffff0a;
+  color: var(--text);
+}
+nav [aria-current] {
+  color: var(--mint);
+  background: #84f1c714;
+}
+aside small {
+  margin-top: auto;
+  padding-left: 10px;
+  font-size: 12px;
+}
+select {
+  display: none;
+}
+main {
+  overflow: auto;
+  padding: 0 34px;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+main:focus-visible {
+  box-shadow: inset 0 0 0 1px #84f1c75c;
+}
+article,
+.results,
+#empty {
+  max-width: 720px;
+  margin: auto;
+}
+.results {
+  position: sticky;
+  top: 0;
+  background: var(--paper);
+  z-index: 1;
+  height: 52px;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  color: var(--quiet);
+}
+.results button {
+  color: var(--mint);
+  padding: 4px;
+}
+section,
+#empty {
+  padding: 28px 0;
+}
+section {
+  border-bottom: 1px solid var(--line);
+}
+section:last-child {
+  border: 0;
+}
+section:not(:has(~ section:not([hidden]))) {
+  min-height: 100vh;
+}
+h2 {
+  font-size: 21px;
+  line-height: 1.5;
+  margin-bottom: 12px;
+}
+h3 {
+  font-size: 15px;
+  margin: 20px 0 5px;
+}
+p,
+li {
+  color: #c9cfd5;
+}
+p + p,
+li + li {
+  margin-top: 9px;
+}
+strong,
+li h3 {
+  color: var(--text);
+}
+code {
+  font:
+    13px/1.5 Consolas,
+    monospace;
+  color: #b1d4ff;
+  user-select: all;
+}
+ol {
+  padding-left: 21px;
+}
+li::marker {
+  color: var(--mint);
+}
+.steps {
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+.steps li {
+  position: relative;
+  padding-left: 36px;
+  counter-increment: step;
+}
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  color: var(--mint);
+  background: #84f1c713;
+  border-radius: 50%;
+  width: 24px;
+  line-height: 24px;
+  text-align: center;
+  font-weight: 600;
+  font-size: 13px;
+}
+.tip {
+  padding: 0 0 0 14px;
+  margin-top: 20px;
+  border-left: 2px solid var(--mint);
+  color: #b4e6d3;
+}
+::highlight(matches) {
+  color: #ffe4a7;
+  background-color: #f6c78230;
+}
+@media (max-width: 675px) {
+  body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  aside {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 166px;
+    padding: 12px 16px;
+    gap: 12px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  header,
+  nav,
+  aside small {
+    display: none;
+  }
+  select {
+    display: block;
+    background: #23282d;
+  }
+  main {
+    padding: 0 20px;
+  }
+  section {
+    padding: 20px 0;
+  }
+}

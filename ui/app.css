@@ -308,7 +308,42 @@ footer .group {
   margin-top: 22px;
 }
 .live {
-  padding: 8px 21px 0;
+  padding: 7px 21px 0;
+}
+#tracks {
+  padding: 0 20px 4px;
+}
+.choices {
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 8px;
+  background: #101316;
+}
+.choices button {
+  flex: 1;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.choices button[aria-pressed="true"] {
+  color: var(--mint);
+  background: #293b36;
+  font-weight: 600;
+}
+.option {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.option .choices {
+  margin: 7px 0 5px;
+}
+.option small {
+  display: block;
+}
+#tracks:not([hidden]) ~ main .empty {
+  min-height: 96%;
 }
 .live > .row:first-child {
   height: 20px;
@@ -333,9 +368,12 @@ footer .group {
   margin-left: auto;
 }
 .plot {
-  height: 86px;
+  height: 65px;
   position: relative;
   margin: 4px 0 9px;
+}
+#tracks:not([hidden]) ~ main .plot {
+  height: 58px;
 }
 .plot canvas {
   display: block;
@@ -351,7 +389,7 @@ footer .group {
 .stats {
   display: flex;
   justify-content: space-between;
-  padding: 5px 0 14px;
+  padding: 3px 0 9px;
 }
 .stats b {
   font-weight: 550;
@@ -370,7 +408,7 @@ footer .group {
 }
 .route {
   width: 100%;
-  height: 56px;
+  height: 52px;
   padding: 0 0 0 1px;
   display: flex;
   gap: 12px;
@@ -531,7 +569,7 @@ select {
   gap: 7px;
 }
 #search select {
-  width: 97px;
+  width: 112px;
   padding: 0 5px;
   flex: none;
 }

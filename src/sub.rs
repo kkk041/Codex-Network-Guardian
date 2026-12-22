@@ -277,8 +277,12 @@ pub fn parse(input: &str) -> R<(String, Vec<V>, usize)> {
         }
     };
     let kind = if s.lines().any(|l| l.trim().starts_with("proxies:")) || s.starts_with('{') {
-        let y: V = serde_yaml::from_str(s).map_err(|_| "Clash YAML 解析失败")?;
-        for n in y["proxies"].as_array().ok_or("未找到内嵌 proxies 列表")? {
+        let y: V =
+            serde_yaml::from_str(s).map_err(|_| "这份 Clash 订阅的格式不对，请重新复制链接。")?;
+        for n in y["proxies"]
+            .as_array()
+            .ok_or("这份订阅里没有节点列表，请换用包含节点的订阅链接。")?
+        {
             push(Some(n.clone()))
         }
         "Clash"
@@ -309,52 +313,70 @@ pub fn parse(input: &str) -> R<(String, Vec<V>, usize)> {
         }
     };
     if nodes.is_empty() {
-        return Err("未识别到有效节点，可能是登录页、订阅过期或格式不受支持".into());
+        return Err("没找到能导入的节点。请检查订阅是否到期，或换成 Clash 格式的订阅链接。".into());
     }
     if nodes.len() > 600 {
-        return Err("单个订阅超过 600 个节点".into());
+        return Err("这条订阅的节点太多了，每条最多 600 个。".into());
     }
     Ok((kind.into(), nodes, skipped))
 }
 pub fn subscription_url(raw: &str) -> R<Url> {
-    let mut url = Url::parse(raw.trim()).map_err(|_| "订阅地址无效")?;
+    let mut url = Url::parse(raw.trim()).map_err(|_| "链接不完整，请重新复制完整的订阅链接。")?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return Err("仅接受 HTTPS 订阅地址".into());
+        return Err("请使用 HTTPS 开头、不带登录用户名和密码的订阅链接。".into());
     }
     // A fragment is never sent to the provider. Keep the signed query untouched.
     url.set_fragment(None);
     Ok(url)
 }
-pub fn fetch(raw: &str, label: String) -> R<Feed> {
+pub fn fetch(raw: &str, label: String, device: bool) -> R<Feed> {
     let url = subscription_url(raw)?;
     let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .user_agent("clash.meta/1.19")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(18));
-    if let Some(p) = crate::win::previous()?.upstream().ok().flatten() {
-        builder = builder.proxy(
-            reqwest::Proxy::https(format!("http://127.0.0.1:{p}")).map_err(|_| "原代理不可用")?,
-        )
+    if !device {
+        if let Some(p) = crate::win::previous()?.upstream().ok().flatten() {
+            builder = builder.proxy(
+                reqwest::Proxy::https(format!("http://127.0.0.1:{p}"))
+                    .map_err(|_| "原来的代理用不了，请先检查网络设置。")?,
+            )
+        }
     }
-    let c = builder.build().map_err(|_| "无法初始化 HTTPS")?;
-    let response = c
-        .get(url.clone())
-        .send()
-        .map_err(|_| "拉取失败，请检查网络、证书和订阅地址")?;
+    let c = builder
+        .build()
+        .map_err(|_| "无法建立安全连接，请检查 Windows 的日期和时间。")?;
+    let response = c.get(url.clone()).send().map_err(|e| {
+        if e.is_timeout() {
+            "等了 18 秒还没收到订阅，请检查网络后再试。"
+        } else {
+            "无法安全连接订阅网站。请检查网络、链接和电脑时间，或联系供应商检查网站证书。"
+        }
+    })?;
     if !response.status().is_success() {
-        return Err(format!("订阅服务返回 HTTP {}", response.status().as_u16()));
+        let code = response.status().as_u16();
+        return Err(match code {
+            401 | 403 | 404 | 410 => {
+                format!("供应商没有提供节点（{code}）。请检查订阅是否到期，或重新复制链接。")
+            }
+            300..=399 => "链接跳转到了别处，请向供应商索取直接下载订阅的链接。".into(),
+            429 => "更新得太频繁了，请过几分钟再试。".into(),
+            _ => format!("订阅网站暂时无法提供节点（{code}），请稍后再试。"),
+        });
     }
     let mut buf = vec![];
     response
         .take(4_194_305)
         .read_to_end(&mut buf)
-        .map_err(|_| "下载中断")?;
+        .map_err(|_| "订阅只下载了一部分，请稍后再试。")?;
     if buf.len() > 4_194_304 {
-        return Err("订阅超过 4 MiB".into());
+        return Err("订阅文件太大了，请使用不超过 4 MiB 的文件。".into());
     }
-    let (kind, nodes, skipped) =
-        parse(std::str::from_utf8(&buf).map_err(|_| "订阅不是 UTF-8 文本")?)?;
+    let (kind, nodes, skipped) = parse(
+        std::str::from_utf8(&buf)
+            .map_err(|_| "读不懂订阅内容，请向供应商索取 UTF-8 格式的链接。")?,
+    )?;
     Ok(Feed {
         url: url.to_string(),
         label,

@@ -46,7 +46,7 @@ pub fn crypt(data: &[u8], encrypt: bool) -> R<Vec<u8>> {
             CryptUnprotectData(&input, null_mut(), null(), null(), null(), 1, &mut out)
         };
         if ok == 0 {
-            return Err("Windows DPAPI 加解密失败，请确认当前登录用户".into());
+            return Err("Windows 无法保护或读取本地数据，请使用保存订阅时的 Windows 账户。".into());
         }
         let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         LocalFree(out.pbData.cast());
@@ -58,7 +58,7 @@ pub fn save(name: &str, bytes: &[u8]) -> R<()> {
     fs::create_dir_all(root())
         .and_then(|_| fs::write(&temp, bytes))
         .and_then(|_| fs::rename(temp, root().join(name)))
-        .map_err(|_| "本地数据保存失败".into())
+        .map_err(|_| "设置没能保存到电脑，请检查磁盘空间和文件夹权限。".into())
 }
 pub fn codex() -> bool {
     unsafe {
@@ -116,7 +116,7 @@ pub fn startup() -> bool {
         .is_ok()
 }
 pub fn autostart(enable: bool) -> R<()> {
-    let k = run_key().map_err(|_| "无法打开登录启动项")?;
+    let k = run_key().map_err(|_| "无法打开 Windows 启动设置，请检查账户权限。")?;
     if enable {
         k.set_value(
             NAME,
@@ -127,7 +127,7 @@ pub fn autostart(enable: bool) -> R<()> {
     } else {
         Ok(())
     }
-    .map_err(|_| "无法更改启动项".into())
+    .map_err(|_| "没能更改登录时自动启动的设置，请检查账户权限。".into())
 }
 #[link(name = "wininet")]
 extern "system" {
@@ -167,13 +167,13 @@ impl Original {
             match k.get_value(name) {
                 Ok(v) => Ok(Some(v)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                _ => Err("系统代理配置无法识别".into()),
+                _ => Err("读不懂 Windows 当前的代理设置，暂时不做改动。".into()),
             }
         };
         let enabled = match k.get_value("ProxyEnable") {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            _ => return Err("无法判断系统代理状态".into()),
+            _ => return Err("无法判断 Windows 是否正在使用代理，请检查网络设置。".into()),
         };
         Ok(Self {
             enabled,
@@ -186,7 +186,7 @@ impl Original {
     }
     pub fn upstream(&self) -> R<Option<u16>> {
         if !self.pac.is_empty() {
-            return Err("检测到 PAC，保持观察模式".into());
+            return Err("Windows 正在用自动配置脚本。Guardian 只能测速，不会改动这项设置。".into());
         }
         if self.enabled == 0 {
             return Ok(None);
@@ -200,23 +200,25 @@ impl Original {
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|&p| p > 0 && p != 17897)
             .map(Some)
-            .ok_or_else(|| "原代理不是受支持的单一本地 HTTP 代理，未接管".into())
+            .ok_or_else(|| {
+                "当前的代理设置不能安全替换，请先关闭其他代理软件，或联系网络管理员。".into()
+            })
     }
     fn set(&self) -> R<()> {
         let k = proxy_key()?;
         if self.enabled == 0 {
             k.set_value("ProxyEnable", &0u32)
-                .map_err(|_| "代理恢复失败")?
+                .map_err(|_| "没能换回原来的网络，请检查 Windows 的代理设置。")?
         }
         if let Some(ref s) = self.server {
             k.set_value("ProxyServer", s)
-                .map_err(|_| "代理地址写入失败")?
+                .map_err(|_| "Windows 不允许更改代理地址，请检查账户权限。")?
         } else {
             let _ = k.delete_value("ProxyServer");
         }
         if self.enabled != 0 {
             k.set_value("ProxyEnable", &self.enabled)
-                .map_err(|_| "无法启用代理")?
+                .map_err(|_| "Windows 没能开启代理，请检查账户权限。")?
         }
         notify();
         Ok(())
@@ -224,7 +226,7 @@ impl Original {
     pub fn take(&self) -> R<()> {
         self.upstream()?;
         if Self::read()? != *self {
-            return Err("系统代理已变化，请重新开启接管".into());
+            return Err("其他程序刚改了网络设置，请检查后重新开启网络管理。".into());
         }
         save(
             "restore.dat",
@@ -234,7 +236,7 @@ impl Original {
             .args(["--watch", &std::process::id().to_string()])
             .creation_flags(0x08000000)
             .spawn()
-            .map_err(|_| "恢复进程启动失败")?;
+            .map_err(|_| "不能保证退出后换回原来的网络，已取消这次更改。")?;
         let r = Self {
             enabled: 1,
             server: Some(LOCAL.into()),
@@ -251,9 +253,10 @@ pub fn previous() -> R<Original> {
     let path = root().join("restore.dat");
     let cur = Original::read()?;
     if cur.owned() {
-        let data = fs::read(&path).map_err(|_| "代理备份无法读取")?;
-        let old: Original =
-            serde_json::from_slice(&crypt(&data, false)?).map_err(|_| "代理备份损坏")?;
+        let data =
+            fs::read(&path).map_err(|_| "找不到原来的代理设置，请检查 Windows 的代理页面。")?;
+        let old: Original = serde_json::from_slice(&crypt(&data, false)?)
+            .map_err(|_| "原来的网络设置备份已损坏，请在 Windows 里手动检查代理。")?;
         return Ok(old);
     }
     Ok(cur)
