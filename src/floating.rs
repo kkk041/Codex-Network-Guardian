@@ -2,8 +2,8 @@ use crate::win;
 use serde::{Deserialize, Serialize};
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 
-const PANEL: (u32, u32) = (364, 468);
-const PILL: (u32, u32) = (264, 74);
+const PANEL: (u32, u32) = (324, 250);
+const PILL: (u32, u32) = (244, 56);
 
 #[derive(Serialize, Deserialize)]
 pub struct Layout {

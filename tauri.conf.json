@@ -1,6 +1,6 @@
 {
   "productName": "Codex Network Guardian",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "local.codex-network-guardian.desktop",
   "build": { "frontendDist": "ui" },
   "app": {
@@ -8,8 +8,8 @@
     "windows": [
       {
         "title": "Codex Network Guardian",
-        "width": 364,
-        "height": 468,
+        "width": 324,
+        "height": 250,
         "resizable": false,
         "decorations": false,
         "transparent": true,

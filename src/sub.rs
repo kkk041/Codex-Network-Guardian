@@ -329,20 +329,18 @@ pub fn subscription_url(raw: &str) -> R<Url> {
     url.set_fragment(None);
     Ok(url)
 }
-pub fn fetch(raw: &str, label: String, device: bool) -> R<Feed> {
+pub fn fetch(raw: &str, label: String) -> R<Feed> {
     let url = subscription_url(raw)?;
     let mut builder = reqwest::blocking::Client::builder()
         .no_proxy()
         .user_agent("clash.meta/1.19")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(18));
-    if !device {
-        if let Some(p) = crate::win::previous()?.upstream().ok().flatten() {
-            builder = builder.proxy(
-                reqwest::Proxy::https(format!("http://127.0.0.1:{p}"))
-                    .map_err(|_| "原来的代理用不了，请先检查网络设置。")?,
-            )
-        }
+    if let Some(p) = crate::win::previous()?.upstream()? {
+        builder = builder.proxy(
+            reqwest::Proxy::https(format!("http://127.0.0.1:{p}"))
+                .map_err(|_| "原来的代理用不了，请先检查网络设置。")?,
+        )
     }
     let c = builder
         .build()

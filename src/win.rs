@@ -244,7 +244,9 @@ impl Original {
         Ok(())
     }
     pub fn take(&self) -> R<()> {
-        self.upstream()?;
+        if self.upstream()?.is_some_and(|p| !listening(p)) {
+            return Err("原代理没在运行，暂不切换。请先检查原代理软件。".into());
+        }
         if Self::read()? != *self {
             return Err("其他程序刚改了网络设置，请检查后重新开启网络管理。".into());
         }

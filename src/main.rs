@@ -3,7 +3,6 @@ mod core;
 mod diagnostics;
 mod floating;
 mod guard;
-mod routing;
 mod startup;
 mod sub;
 mod win;
@@ -41,10 +40,7 @@ fn action(state: tauri::State<Bridge>, op: String, a: String, b: String) -> Resu
 #[tauri::command]
 async fn open_guide(app: tauri::AppHandle, topic: Option<String>) -> Result<(), String> {
     let section = match topic.as_deref() {
-        Some(
-            id @ ("settings" | "rules" | "metrics" | "nodes" | "feeds" | "events" | "window"
-            | "trouble" | "privacy" | "check"),
-        ) => id,
+        Some(id @ ("metrics" | "feeds" | "events" | "trouble" | "privacy" | "check")) => id,
         _ => "start",
     };
     let script = format!("window.guardianTopic = {}; window.dispatchEvent(new CustomEvent('guardian-topic', {{detail: window.guardianTopic}}));", serde_json::json!(section));
@@ -90,7 +86,6 @@ fn main() {
             floating::setup(&w)?;
             let menu = MenuBuilder::new(app)
                 .text("show", "显示浮窗")
-                .text("pause", "暂停 / 继续")
                 .text("guide", "使用说明")
                 .separator()
                 .text("exit", "换回原网络并退出")
@@ -113,13 +108,6 @@ fn main() {
                                 show(&app)
                             }
                         });
-                    }
-                    "pause" => {
-                        let _ = app.state::<Bridge>().tx.send(Msg::Action(
-                            "pause".into(),
-                            String::new(),
-                            String::new(),
-                        ));
                     }
                     "exit" => {
                         let _ = app.state::<Bridge>().tx.send(Msg::Exit);

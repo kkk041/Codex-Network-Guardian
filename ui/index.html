@@ -17,27 +17,14 @@
           <div id="windowTools"></div>
         </header>
         <div id="warning" hidden role="alert"></div>
-        <div id="tracks" role="group" aria-label="查看线路" hidden></div>
-        <div id="search" hidden>
-          <input
-            type="search"
-            aria-label="搜索节点"
-            placeholder="搜节点、订阅或类型"
-          />
-          <select aria-label="节点排序">
-            <option value="score">高分在前</option>
-            <option value="delay">延迟低的在前</option>
-            <option value="name">名称排序</option>
-          </select>
-        </div>
         <main></main>
         <footer></footer>
       </section>
     </div>
-    <dialog>
+    <dialog aria-labelledby="dialog-title">
       <form>
         <div class="row">
-          <h2></h2>
+          <h2 id="dialog-title"></h2>
           <button
             type="button"
             data-cmd="close"

@@ -5,9 +5,6 @@ use windows_sys::Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER, NetworkManagemen
 
 pub fn app(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
-        "msedge.exe" | "chrome.exe" | "firefox.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" => {
-            Some("browser")
-        }
         "codex.exe" => Some("codex"),
         "cc-switch.exe" | "cc_switch.exe" | "ccswitch.exe" | "cc switch.exe" => Some("switch"),
         _ => None,
@@ -72,28 +69,29 @@ fn inspect(
         .map(|r| (port(r.dwLocalPort), r.dwOwningPid))
         .collect();
     let entry = pid.is_some_and(|id| listeners.get(&win::PORT) == Some(&id));
-    let mut result = json!({"entry":entry,"oldListening":old.map(|p|listeners.contains_key(&p))});
-    for name in ["browser", "codex", "switch"] {
-        let mut ports = Vec::new();
-        for row in rows {
-            if row.dwState != MIB_TCP_STATE_ESTAB as u32
-                || !loopback(row.dwRemoteAddr)
-                || apps.get(&row.dwOwningPid) != Some(&name)
-            {
-                continue;
-            }
-            let p = port(row.dwRemotePort);
-            let to_switch = listeners.get(&p).and_then(|id| apps.get(id)) == Some(&"switch");
-            if (Some(p) == old || p == win::PORT || p == 7897 || to_switch) && !ports.contains(&p) {
-                ports.push(p);
-            }
+    let mut result = json!({"entry":entry,"oldListening":old.map(|p|listeners.contains_key(&p)),"viaSwitch":false});
+    let mut ports = vec![];
+    for row in rows {
+        if row.dwState != MIB_TCP_STATE_ESTAB as u32 || !loopback(row.dwRemoteAddr) {
+            continue;
         }
-        ports.sort_unstable();
-        result[name] = json!({"running":apps.values().any(|&a|a==name),"ports":ports});
+        let p = port(row.dwRemotePort);
+        let to_switch = listeners.get(&p).and_then(|id| apps.get(id)) == Some(&"switch");
+        let from_codex = apps.get(&row.dwOwningPid) == Some(&"codex");
+        if to_switch && from_codex {
+            result["viaSwitch"] = json!(true);
+        }
+        if from_codex
+            && (Some(p) == old || p == win::PORT || p == 7897 || to_switch)
+            && !ports.contains(&p)
+        {
+            ports.push(p);
+        }
     }
+    ports.sort_unstable();
+    result["ports"] = json!(ports);
     result
 }
-
 pub fn snapshot(
     apps: Option<&HashMap<u32, &'static str>>,
     before: Option<&Original>,
@@ -152,9 +150,18 @@ mod tests {
         ];
         let v = inspect(&rows, &apps, Some(7897), Some(9));
         assert_eq!(v["entry"], true);
-        assert_eq!(v["browser"]["ports"], json!([17897]));
-        assert_eq!(v["codex"]["ports"], json!([15721]));
-        assert_eq!(v["switch"]["ports"], json!([7897]));
+        assert_eq!(v["ports"], json!([15721]));
+        assert_eq!(v["viaSwitch"], true);
+        assert_eq!(
+            inspect(
+                &[listen(3, 15721), connect(3, 7897)],
+                &apps,
+                Some(7897),
+                Some(9)
+            )["viaSwitch"],
+            false
+        );
+        assert_eq!(app("chrome.exe"), None);
         assert_eq!(v["oldListening"], false);
         assert_eq!(inspect(&rows, &apps, None, Some(8))["entry"], false);
     }
