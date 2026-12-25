@@ -4,6 +4,24 @@ const nav = document.querySelector("nav");
 const chapters = document.querySelector("#chapters");
 const results = document.querySelector(".results");
 const sections = [...document.querySelectorAll("section")];
+const states = document.getElementById("states");
+for (const [id, state] of Object.entries(guardianStates)) {
+  const item = document.createElement("div");
+  item.id = `state-${id}`;
+  item.className = `explanation ${state.tone}`;
+  const title = document.createElement("h3");
+  title.textContent = state.label;
+  const meaning = document.createElement("p");
+  meaning.textContent = state.meaning;
+  const action = document.createElement("p");
+  action.textContent = state.action;
+  const prefix = document.createElement("strong");
+  prefix.textContent = "怎么做：";
+  action.prepend(prefix);
+  item.append(title, meaning, action);
+  states.append(item);
+}
+const explanations = [...states.querySelectorAll(".explanation")];
 for (const icon of document.querySelectorAll("[data-icon]:not(section)")) {
   icon.ariaHidden = "true";
   icon.innerHTML = icons[icon.dataset.icon];
@@ -37,6 +55,11 @@ function jump(section) {
 }
 function filter() {
   const term = search.value.trim().toLowerCase();
+  const matches = explanations.filter((item) => item.textContent.toLowerCase().includes(term));
+  for (const item of explanations) {
+    item.classList.remove("selected");
+    item.hidden = matches.length > 0 && !matches.includes(item);
+  }
   const ranges = [];
   let count = 0;
   for (const [i, s] of sections.entries()) {
@@ -75,7 +98,9 @@ function filter() {
 function showTopic(id) {
   search.value = "";
   filter();
-  jump(sections.find((s) => s.id === id) || sections[0]);
+  const item = explanations.find((row) => row.id === id);
+  item?.classList.add("selected");
+  jump(item || sections.find((s) => s.id === id) || sections[0]);
 }
 search.addEventListener("input", filter);
 chapters.addEventListener("change", () =>

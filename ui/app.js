@@ -80,16 +80,12 @@ $("dialog").onclose = () => {
   $("#fields").replaceChildren();
   submit = null;
 };
-async function help() {
-  const topic = $("#url")
+async function help(state) {
+  const topic = state ? `state-${state}` : $("#url")
     ? "feeds"
     : page !== "home"
       ? (page === "proxy" ? "check" : page)
-      : s?.error
-        ? "trouble"
-        : s?.enabled
-          ? "metrics"
-          : "start";
+      : s ? `state-${guardianState(s)}` : "start";
   try {
     await invoke("open_guide", { topic });
   } catch (e) {
@@ -134,7 +130,7 @@ document.addEventListener("click", (e) => {
     case "expand":
       return widget(op);
     case "guide":
-      return help();
+      return help(i);
     case "goto":
       return go(i);
     case "dismiss":
@@ -188,69 +184,48 @@ document.addEventListener("click", (e) => {
       return send(op);
   }
 });
-function status() {
-  const l = s.lane;
-  if (!s.core) return ["缺少组件", "warn"];
-  if (!s.feeds.length) return [s.busy ? "正在添加" : "未添加订阅", "quiet"];
-  if (!s.enabled) return ["守护未开启", "quiet"];
-  if (s.local || s.diagnostics?.viaSwitch) return ["检测到本机转发", "warn"];
-  if (!s.provider) return ["无法确认服务商", "warn"];
-  if (s.dns === false) return ["地址暂不可用", "warn"];
-  if (s.backoff) return ["服务商暂时繁忙", "warn"];
-  if (s.unobserved || (s.running && !s.diagnostics?.entry))
-    return ["正在重新检查", "warn"];
-  if (l.retrying) return ["正在重试", "warn"];
-  if (s.codex && s.diagnostics?.previousRoute && !s.confirmed)
-    return ["旧连接仍在使用", "quiet"];
-  if (!s.ready || !l.verified)
-    return l.total && l.tested === l.total && !l.available
-      ? ["暂无可用线路", "warn"]
-      : ["正在准备线路", "quiet"];
-  if (s.launching) return ["正在启动 Codex", "quiet"];
-  if (!s.codex) return ["线路已就绪", "quiet"];
-  const age = Date.now() / 1000 - s.confirmed;
-  if (s.confirmed && age >= 0 && age < 30)
-    return ["已确认服务商连接", "good"];
-  return ["等待 Codex 连接", "quiet"];
+function hint(id) {
+  const d = s.diagnostics;
+  switch (id) {
+    case "missing": return "请完整解压，保留 mihomo.exe";
+    case "empty": return "支持 Clash、Surge 和通用订阅";
+    case "adding": return "正在检查订阅里的线路";
+    case "off": return `已保存 ${s.lane.total} 条线路`;
+    case "local": return "还看不到转发后走的线路";
+    case "provider": return "请检查 Codex 选用的服务商";
+    case "dns": return "已暂停测速，请检查网络和域名";
+    case "busy": return "保留当前线路，等一分钟再测";
+    case "checking": return s.unobserved ? "暂时读不到连接信息" : "正在检查本机入口";
+    case "failed": return "请检查网络，或到订阅页更新线路";
+    case "retry": return "刚才没测通，正在重新检查";
+    case "old": return "等下次连接时再用新线路";
+    case "preparing": return `已检查 ${s.lane.tested} / ${s.lane.total} 条线路`;
+    case "opening": return "请稍等，不用重复点";
+    case "waiting": return "线路准备好了，随时可以启动";
+    case "first":
+      if (d.sources?.length) return "已连到入口，还没看到服务商连接";
+      if (d.proxy?.codex?.length) return "连到了系统代理，专属线路还没确认";
+      return "还没看到连接，可以发条消息试试";
+    case "slow": return "连续 3 次偏慢，正在比较备用线路";
+    case "active": return d.previousRoute ? "新旧线路上都有连接" : `最近确认 ${clock(s.lastConfirmed)} · 当前线路`;
+    case "idle": {
+      const last = new Date(s.lastConfirmed * 1000);
+      const day = last.toDateString() === new Date().toDateString() ? "" : `${last.getMonth() + 1}月${last.getDate()}日 `;
+      return `上次确认连接 ${day}${clock(s.lastConfirmed)}`;
+    }
+  }
 }
-function hint(tone) {
-  if (s.local || s.diagnostics?.viaSwitch) return "无法确认本机转发后的出口";
-  if (!s.provider) return "请检查 Codex 的服务商配置";
-  if (s.dns === false) return "无法确认公网地址，已暂停测速";
-  if (s.backoff) return "保留当前线路，稍后再测";
-  if (s.unobserved) return "暂时读不到连接状态";
-  if (s.running && !s.diagnostics?.entry) return "正在核对专属入口";
-  if (s.diagnostics?.previousRoute)
-    return tone === "good" ? "新旧线路上都有连接" : "新线路尚未确认，旧连接没有切换";
-  if (s.lane.slow) return "连续 3 次偏慢，正在检查备用线路";
-  if (tone === "good") return `最近确认 ${clock(s.confirmed)} · 当前线路`;
-  if (!s.ready) return `已检查 ${s.lane.tested} / ${s.lane.total} 条线路`;
-  if (s.launching) return "等待 Codex 打开";
-  if (!s.codex) return "专属入口已测通";
-  if (s.diagnostics?.sources?.length) return "已连到入口，尚未确认服务商连接";
-  if (s.diagnostics?.proxy?.codex?.length) return "已连到系统代理，尚未确认专属线路";
-  return "未确认接入，任务结束后从浮窗启动";
-}
-function home(label, tone) {
+function home(id) {
+  const { label, tone } = guardianStates[id];
+  const state = `<button class="status ${tone}" data-cmd="guide:${id}" title="查看这个状态的说明">${label}</button>`;
+  const icon = { missing: "circle-alert", empty: "link-2", adding: "link-2", off: "shield-off" }[id];
+  if (icon) return `<div class="empty">${icons[icon]}<h2>${state}</h2><small>${esc(hint(id))}</small></div>`;
   const l = s.lane;
-  if (!s.core)
-    return empty("circle-alert", "缺少 mihomo.exe", "请完整解压便携包");
-  if (!s.feeds.length)
-    return empty(
-      "link-2",
-      s.busy ? "正在检查订阅" : "还没有线路",
-      s.busy ? "正在读取供应商的节点" : "Clash · Surge · 通用订阅",
-    );
-  if (!s.enabled)
-    return empty("shield-off", "守护未开启", `已保存 ${l.total} 条线路`);
-  const detail = s.ready && !l.slow && !s.diagnostics?.previousRoute && (tone === "good" || !s.codex) && l.node
-    ? `${l.node} · ${s.provider}` : hint(tone);
-  return `<div class="home"><div class="state"><span class="status ${tone}">${label}</span><small>服务商网络延迟</small></div>
+  const detail = id === "active" && !s.diagnostics.previousRoute && l.node
+    ? `${l.node} · ${s.provider}` : hint(id);
+  return `<div class="home"><div class="state">${state}<small>服务商网络延迟</small></div>
     <div class="measure"><div class="number">${l.delay ?? "--"}<small>毫秒</small></div><canvas aria-label="最近测试延迟" role="img"></canvas></div>
     <button data-cmd="goto:check" class="route" title="${esc(detail)} · 连接详情" aria-label="连接详情">${icons.radio}<span class="cut">${esc(detail)}</span>${icons["chevron-right"]}</button></div>`;
-}
-function empty(icon, label, hint) {
-  return `<div class="empty">${icons[icon]}<h2>${esc(label)}</h2><small>${esc(hint)}</small></div>`;
 }
 function row(title, small, tool = "") {
   return `<div class="row"><div class="grow"><div class="cut" title="${esc(title)}">${esc(title)}</div>${small ? `<small class="cut" title="${esc(small)}">${esc(small)}</small>` : ""}</div>${tool}</div>`;
@@ -283,15 +258,15 @@ function feeds() {
     )
   );
 }
-function check() {
-  const [label, tone] = status();
+function check(id) {
+  const { label } = guardianStates[id];
   const l = s.lane;
   const provider = s.provider || (s.local ? "本机或内网" : "未知服务商");
   const q = l.quality;
   const reason = s.backoff || s.unobserved || s.dns === false || !s.running
-    ? "暂缓选线" : l.reason || "正在检查线路";
+    ? "先不换线路" : l.reason || "正在检查线路";
   return (
-    row(label, hint(tone)) +
+    row(label, hint(id), btn(`guide:${id}`, "circle-question-mark", "查看这个状态的说明")) +
     row(l.node ? `新连接 · ${l.node}` : "自动选线", `${provider}${s.inferred ? " · 根据默认配置推测" : ""}`) +
     row(
       `可靠备用 ${l.backups ?? 0} 条${q ? ` · ${q.score} 分 · 波动 ${q.jitter} ms` : ` · 测通 ${l.available}/${l.total}`}`,
@@ -339,7 +314,7 @@ function events() {
         ([t, msg]) =>
           `<div class="event"><time>${clock(t)}</time><span>${esc(msg)}</span></div>`,
       )
-      .join("") || empty("history", "暂无记录", "")
+      .join("") || `<div class="empty">${icons.history}<h2>还没有记录</h2></div>`
   );
 }
 function draw() {
@@ -408,13 +383,13 @@ function draw() {
   });
 }
 function render() {
-  const [label, tone] = status(),
-    alert = error || (s.error !== dismissed ? s.error : "");
+  const id = guardianState(s);
+  const alert = error || (s.error !== dismissed ? s.error : "");
   if (innerHeight < 120) {
-    const color = alert ? "warn" : tone;
+    const { label, tone } = guardianStates[alert ? "alert" : id];
     html(
       "#pill",
-      `${icons.activity}<div class="grow status ${color}">${alert ? "请查看提示" : label}</div><strong title="测试延迟">${s.lane.delay ?? "--"}<span class="unit">ms</span></strong>${btn("expand", "chevron-down", "展开浮窗")}`,
+      `${icons.activity}<div class="grow status ${tone}">${label}</div><strong title="测试延迟">${s.lane.delay ?? "--"}<span class="unit">ms</span></strong>${btn("expand", "chevron-down", "展开浮窗")}`,
     );
     return;
   }
@@ -443,7 +418,7 @@ function render() {
   );
   html(
     "main",
-    page === "home" ? home(label, tone) : { check, proxy, events, feeds }[page](),
+    page === "home" ? home(id) : { check, proxy, events, feeds }[page](id),
   );
   const show = page === "home";
   $("footer").hidden = !show;

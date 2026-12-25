@@ -245,6 +245,34 @@ li::marker {
   border-left: 2px solid var(--mint);
   color: #b4e6d3;
 }
+.explanation {
+  --dot: var(--quiet);
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.explanation.good { --dot: var(--mint); }
+.explanation.warn { --dot: #ffcd87; }
+.explanation.bad { --dot: #ff958e; }
+.explanation.selected {
+  padding-left: 14px;
+  border-left: 2px solid var(--dot);
+  background: #ffffff06;
+}
+.explanation h3 {
+  margin: 0 0 5px;
+  color: var(--dot);
+}
+.explanation h3::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin: 0 8px 2px 0;
+  background: currentColor;
+}
+.explanation p + p { margin-top: 4px; }
+.explanation:last-child { border-bottom: 0; }
 ::highlight(matches) {
   color: #ffe4a7;
   background-color: #f6c78230;

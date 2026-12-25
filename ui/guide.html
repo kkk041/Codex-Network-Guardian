@@ -6,6 +6,7 @@
     <title>使用说明 · Codex Network Guardian</title>
     <link rel="stylesheet" href="guide.css" />
     <script defer src="icons.js"></script>
+    <script defer src="states.js"></script>
     <script defer src="guide.js"></script>
   </head>
   <body>
@@ -25,7 +26,7 @@
       </label>
       <nav aria-label="使用说明目录"></nav>
       <select id="chapters" aria-label="跳到章节"></select>
-      <small>Codex Guardian · 0.7.0</small>
+      <small>Codex Guardian · 0.7.1</small>
     </aside>
     <main tabindex="0" aria-label="说明正文">
       <div class="results" hidden>
@@ -37,18 +38,20 @@
           <ol class="steps">
             <li><h3>先把手头的任务做完</h3><p>等任务结束，正常退出 Codex，再从托盘退出旧版 Guardian。不用重启电脑，也不用退出其他代理软件。</p></li>
             <li><h3>打开 Guardian，检查订阅</h3><p>完整解压便携包，双击主程序。升级后会保留订阅。没有线路时，点「添加订阅」，粘贴供应商的 HTTPS 链接。</p></li>
-            <li><h3>开启守护，从浮窗启动 Codex</h3><p>v0.6 的守护开关会保留，更早的整机代理授权不沿用。若未开启，点「开启守护」并确认。等显示「线路已就绪」，点「启动 Codex」。原快捷方式不一定会用这条线路。</p></li>
-            <li><h3>发一条消息，查看连接</h3><p>看到绿色「已确认服务商连接」，才说明最近观察到了匹配的连接。点曲线下方一行，查看服务商地址、当前线路和端口。</p></li>
+            <li><h3>开启守护，从浮窗启动 Codex</h3><p>如果还没开启，点「开启守护」并确认。看到「等你启动 Codex」后，点「启动 Codex」。原快捷方式不一定会用这条线路。</p></li>
+            <li><h3>发一条消息，查看连接</h3><p>看到「正在守护」，说明最近确认过连接。点状态文字查看含义，点曲线下方一行查看线路和服务商。</p></li>
           </ol>
           <p class="tip">拖动标题栏或折叠条移动。问号打开说明，图钉切换置顶，双箭头收起，减号隐藏到托盘。单击托盘图标找回。Esc 返回或收起，F1 查看帮助。</p>
         </section>
+        <section id="states" data-title="浮窗状态" data-icon="activity" data-keywords="等待 Codex 连接 已确认服务商连接 线路已就绪 灰色 绿色 黄色 红色 空闲 断线">
+          <h2>浮窗上的状态是什么意思？</h2>
+          <p>绿色表示确认用过当前线路，灰色表示正在准备或等待。黄色要看具体原因，红色表示所有线路都没测通。</p>
+          <p>这里看的是网络连接，不是你有没有在打字。曲线是测速结果，不能用来判断消息是否送达。</p>
+        </section>
         <section id="check" data-title="是否真的接入" data-icon="radio" data-keywords="GW Clash VPN 17897 CC Switch 路由 直连 端口 监听">
           <h2>怎么知道 Codex 用上了这条线路？</h2>
-          <p><strong>线路已就绪：</strong>入口测通了，尚未看到 Codex 运行。点「启动 Codex」打开支持的 Windows 商店版。</p>
-          <p><strong>等待 Codex 连接：</strong>Codex 已打开，但还没看到它通过当前线路连到配置中的服务商。只看到端口 17897 或曲线有数字，都不算确认。</p>
-          <p><strong>已确认服务商连接：</strong>最近 30 秒内，Codex 进程的本机连接、服务商地址和当前节点同时匹配。空闲时提示会消失，短请求也可能错过。不能据此判断每一条消息是否送达。</p>
-          <p><strong>检测到本机转发：</strong>配置指向本机、内网，或 Codex 正连接 CC Switch。无法确认它后面使用的线路。不要为了让提示变绿而关闭正在用的转发工具。</p>
-          <p><strong>旧连接仍在使用：</strong>新线路已选好，但只看到了旧线路上的连接。已有连接会继续使用原线路，等建立新连接后再看。</p>
+          <p>「正在守护」和「空闲守护中」都表示这次确认过连接。Guardian 会同时核对 Codex 的本机连接、服务商地址和端口、所选线路。只看到端口 17897 或曲线有数字，不算确认。</p>
+          <p>短连接可能刚好错过。连接一直开着时，即使你没发消息，也可能一直显示「正在守护」。换线只影响新连接，旧连接可以继续用。</p>
           <h3>怎么查看其他代理软件？</h3>
           <p>点曲线下方一行，再点「连接详情」最下方的代理状态。17897 是 Guardian 的专属入口，其他代理可以用不同端口。无需指定客户端品牌。</p>
           <p>「已设置」表示 Windows 填了地址；「已打开」表示本机有程序等待连接；「连到了」才表示看到了对应进程连接该代理，不代表每条消息都走它。普通本机通信会单独列出。</p>
@@ -76,9 +79,9 @@
         <section id="trouble" data-title="连接不上" data-icon="circle-alert" data-keywords="检测 重试 暂停 退出 找不到 服务商 DNS">
           <h2>先看浮窗提示</h2>
           <p><strong>找不到启动按钮：</strong>要先有可用线路，而且 Codex 已完全退出。还有任务时先继续工作，不要强制结束进程。若提示缺少组件，请完整解压，检查主程序旁的 mihomo.exe 和端口 17897。</p>
-          <p><strong>无法确认服务商：</strong>检查 Codex 配置中的服务商和 HTTPS 地址。「根据默认配置推测」表示地址尚未由实际连接验证。切换服务商后，等几秒再查看。</p>
-          <p><strong>地址暂不可用：</strong>没能确认是公网地址，已暂停测速。检查网络和域名解析。若显示「服务商暂时繁忙」，先等一分钟，反复刷新通常无用。</p>
-          <p><strong>暂无可用线路：</strong>点连接详情里的刷新图标重新检查，或到订阅页更新链接。地址失效或套餐到期时，请向供应商确认。</p>
+          <p><strong>没找到服务商地址：</strong>检查 Codex 配置中的服务商和 HTTPS 地址。切换服务商后，等几秒再查看。</p>
+          <p><strong>地址还没查到：</strong>检查网络和域名解析。若显示「服务商有点忙」，先等一分钟，不用反复刷新。</p>
+          <p><strong>线路都没连上：</strong>点连接详情里的刷新图标重新检查，或到订阅页更新链接。地址失效或套餐到期时，请向供应商确认。</p>
           <p class="tip">暂停或从托盘退出会关闭专属入口，使用它的 Codex 可能断线。要切回原网络，请等任务结束后退出 Codex，再从原快捷方式打开。</p>
         </section>
         <section id="privacy" data-title="数据和边界" data-icon="lock-keyhole" data-keywords="隐私 加密 备份 订阅 本机">

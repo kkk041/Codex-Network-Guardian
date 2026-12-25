@@ -1,4 +1,4 @@
-# Codex Network Guardian · v0.7.0
+# Codex Network Guardian · v0.7.1
 
 Windows 上的 Codex 网络守护浮窗。它为从浮窗启动的 Codex 准备专属代理，按模型服务商的网络表现选线，并检查 Codex 是否真的经过该线路。不接管整台电脑，不需要把 Windows 系统代理指向 Guardian。
 
@@ -10,8 +10,8 @@ Windows 上的 Codex 网络守护浮窗。它为从浮窗启动的 Codex 准备�
 
 1. 等重要任务结束，正常退出 Codex，再从托盘退出旧版 Guardian。完整解压便携包，双击 `Codex Network Guardian.exe`，不用单独运行 `mihomo.exe`，也不用退出其他代理软件。
 2. 检查订阅。升级后保留可读取的订阅及 v0.6 的专属守护开关，不继承更早的整机代理授权。首次使用点「添加订阅」，粘贴 HTTPS 订阅链接。
-3. 如果尚未开启，点「开启守护」并确认。等到「线路已就绪」，从浮窗点「启动 Codex」。目前支持 Windows 商店版，已经运行的 Codex 不会被重启或接管。
-4. 在 Codex 发一条短消息，点曲线下方一行查看详情。**「已确认服务商连接」**表示最近 30 秒内观察到 Codex 通过当前节点连接配置中的服务商。「线路已就绪」只表示入口测通了。
+3. 如果尚未开启，点「开启守护」并确认。看到「等你启动 Codex」，从浮窗点「启动 Codex」。目前支持 Windows 商店版，已经运行的 Codex 不会被重启或接管。
+4. 在 Codex 发一条短消息。**「正在守护」**表示最近 30 秒内确认过这条线路上的服务商连接；**「空闲守护中」**表示之前确认过，最近没再看到连接，线路仍能测通。「等待首次连接」表示本次还没确认。点状态文字查看含义和处理方法，点曲线下方查看连接详情。
 
 暂停或退出 Guardian 会关闭专属入口，可能让依赖它的 Codex 断线。要切回原网络，先结束任务并退出 Codex，再从原快捷方式打开。浏览器等其他应用仍可能需要其他代理软件。
 
@@ -38,6 +38,8 @@ Guardian 通过启动环境传递代理地址。只有进入本机代理且匹�
 ```powershell
 cargo build --release --locked
 cargo test --locked
+# 浮窗状态与说明一致性测试（Node.js）
+node --test tests/states.cjs
 # 指向本地可信的 Mihomo 可执行文件，包含两项隔离集成测试
 $env:CNG_MIHOMO_PATH = (Resolve-Path .\mihomo.exe).Path
 cargo test --locked -- --include-ignored --test-threads=1

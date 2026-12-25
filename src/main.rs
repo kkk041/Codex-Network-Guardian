@@ -41,7 +41,17 @@ fn action(state: tauri::State<Bridge>, op: String, a: String, b: String) -> Resu
 #[tauri::command]
 async fn open_guide(app: tauri::AppHandle, topic: Option<String>) -> Result<(), String> {
     let section = match topic.as_deref() {
-        Some(id @ ("metrics" | "feeds" | "events" | "trouble" | "privacy" | "check")) => id,
+        Some(
+            id @ ("metrics" | "feeds" | "events" | "trouble" | "privacy" | "check" | "states"),
+        ) => id,
+        Some(id)
+            if id.len() <= 32
+                && id
+                    .strip_prefix("state-")
+                    .is_some_and(|key| key.bytes().all(|b| b.is_ascii_lowercase())) =>
+        {
+            id
+        }
         _ => "start",
     };
     let script = format!("window.guardianTopic = {}; window.dispatchEvent(new CustomEvent('guardian-topic', {{detail: window.guardianTopic}}));", serde_json::json!(section));

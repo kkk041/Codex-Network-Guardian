@@ -416,7 +416,8 @@ impl Lane {
         if !routes.is_empty() {
             return None;
         }
-        previous.filter(|&at| at <= t && t - at < 30)
+        // An empty sample can be normal between requests. The UI ages this into idle.
+        previous.filter(|&at| at <= t)
     }
     fn defer_probe(&mut self, i: usize) {
         self.inflight.remove(&i);
@@ -472,6 +473,7 @@ impl Lane {
             "quality":current.filter(|n|!n.samples.is_empty()).map(|n|json!({"score":n.score,"jitter":n.jitter,"ok":n.ok,"count":n.samples.len(),"median":n.quality.median,"p95":n.quality.p95})),
             "last":current.map(|n|n.last),"total":self.nodes.len(),"tested":self.nodes.iter().filter(|n|n.last>0).count(),
             "available":self.nodes.iter().filter(|n|n.good(t)).count(),"verified":self.live(t)&&self.entry.valid(t),
+            "allFailed":!self.nodes.is_empty() && self.nodes.iter().all(|n| n.fail >= 3),
             "retrying":self.entry.failures>0||current.is_some_and(|n|n.fail>0),"trend":self.trend,
             "stable":self.live(t)&&current.is_some_and(|n|n.ready(t))})
     }
@@ -649,7 +651,8 @@ struct Guard {
     dns_next: u64,
     read_next: u64,
     backoff: u64,
-    confirmed: Option<u64>,
+    last_confirmed: Option<u64>,
+    codex_pids: HashSet<u32>,
     launching: bool,
     launch_until: u64,
     epoch: u64,
@@ -688,7 +691,8 @@ impl Guard {
             dns_next: 0,
             read_next: 0,
             backoff: 0,
-            confirmed: None,
+            last_confirmed: None,
+            codex_pids: HashSet::new(),
             launching: false,
             launch_until: 0,
             epoch: 0,
@@ -783,7 +787,7 @@ impl Guard {
         *self.view.lock().unwrap() = json!({"codex":self.codex,"running":self.k.is_some(),"enabled":self.db.enabled,
             "provider":target.map(|p|p.url.trim_end_matches('/').trim_start_matches("https://")),"inferred":target.is_some_and(|p|p.inferred),
             "local":self.provider==Provider::Local,"dns":self.dns,"backoff":t<self.backoff,"unobserved":self.control_misses>0,
-            "ready":self.ready(t),"confirmed":self.confirmed,"launching":self.launching || (!self.codex && t<self.launch_until),
+            "ready":self.ready(t),"lastConfirmed":self.last_confirmed,"launching":self.launching || (!self.codex && t<self.launch_until),
             "diagnostics":self.diagnostics,"active":self.activity.count,"lastSeen":self.activity.last_seen,
             "core":core::path().is_some(),"busy":self.busy,"deferred":self.deferred,"startup":win::startup(),
             "history":self.db.history.iter().take(24).collect::<Vec<_>>(),"error":self.error,"lane":self.lane.snapshot(t),
@@ -804,7 +808,7 @@ impl Guard {
         self.dns = None;
         self.dns_next = 0;
         self.backoff = 0;
-        self.confirmed = None;
+        self.last_confirmed = None;
         self.launching = false;
         self.control_misses = 0;
         self.diagnostics = Value::Null;
@@ -1147,9 +1151,16 @@ impl Guard {
             self.codex = map
                 .values()
                 .any(|&name| matches!(name, "codex" | "desktop"));
-            if !self.codex {
-                self.confirmed = None;
+            let pids: HashSet<_> = map
+                .iter()
+                .filter_map(|(&pid, &name)| (name == "codex").then_some(pid))
+                .collect();
+            if pids != self.codex_pids || pids.is_empty() {
+                self.last_confirmed = None;
+                self.codex_pids = pids;
             }
+        } else {
+            self.last_confirmed = None;
         }
         if t >= self.read_next {
             self.read_next = t + 5;
@@ -1222,10 +1233,10 @@ impl Guard {
                 .is_some_and(|s| s.confirmed.iter().any(|&i| Some(i) != current)))
         };
         self.diagnostics["previousRoute"] = previous_route(self.lane.current);
-        self.confirmed = self.lane.confirmation(
-            self.confirmed,
+        self.last_confirmed = self.lane.confirmation(
+            self.last_confirmed,
             sample.as_ref(),
-            self.diagnostics["entry"] == true,
+            self.diagnostics["entry"] == true && self.diagnostics["viaSwitch"] != true,
             t,
         );
         if sample.is_some() {
@@ -1248,7 +1259,7 @@ impl Guard {
         }
         let busy = self.launching || t < self.launch_until || self.activity.transferring(t);
         if let Some(msg) = self.lane.select(&api, t, busy)? {
-            self.confirmed = None;
+            self.last_confirmed = None;
             self.log(msg);
         }
         self.diagnostics["previousRoute"] = previous_route(self.lane.current);
@@ -1399,7 +1410,7 @@ mod tests {
         assert!(!String::from_utf8(saved).unwrap().contains("routing"));
     }
     #[test]
-    fn confirmation_requires_current_route_and_expires() {
+    fn confirmation_survives_idle_only_on_the_same_route() {
         let lane = Lane {
             current: Some(1),
             ..Default::default()
@@ -1419,7 +1430,14 @@ mod tests {
         assert_eq!(lane.confirmation(at, Some(&traffic), true, 103), None);
         traffic.confirmed.clear();
         assert_eq!(lane.confirmation(at, Some(&traffic), true, 129), at);
-        assert_eq!(lane.confirmation(at, Some(&traffic), true, 130), None);
+        assert_eq!(lane.confirmation(at, Some(&traffic), true, 130), at);
+        assert_eq!(lane.confirmation(at, Some(&traffic), true, 3600), at);
+        traffic.confirmed.push(1);
+        assert_eq!(
+            lane.confirmation(at, Some(&traffic), true, 3601),
+            Some(3601)
+        );
+        traffic.confirmed.clear();
         assert_eq!(lane.confirmation(at, Some(&traffic), true, 90), None);
     }
     #[test]

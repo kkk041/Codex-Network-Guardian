@@ -156,6 +156,19 @@ button[aria-pressed="true"],
 .warn {
   color: var(--amber);
 }
+.bad {
+  color: #ff958e;
+}
+button.status {
+  height: auto;
+  padding: 0;
+  border-radius: 2px;
+}
+button.status:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
 .quiet,
 small {
   color: var(--quiet);
