@@ -1,17 +1,17 @@
 // The widget and the guide share the same labels and explanations.
 const guardianStates = {
   active: {
-    tone: "good", label: "正在守护",
+    tone: "good", label: "连接正常",
     meaning: "最近 30 秒内，看到 Codex 通过当前线路连到了模型服务商。",
     action: "正常使用就好。连接一直开着时，即使你没打字，也可能一直显示这个状态。",
   },
   idle: {
-    tone: "good", label: "空闲守护中",
+    tone: "good", label: "线路待命中",
     meaning: "这次打开 Codex 后，确认用过这条线路。至少 30 秒没再看到匹配的连接，但线路仍能测通。",
-    action: "不用重启，也不用特意发消息。下次看到连接就会显示「正在守护」。下方时间是上次看到连接的时间。",
+    action: "不用重启，也不用特意发消息。下次看到连接就会显示「连接正常」。下方时间是上次看到连接的时间。",
   },
   waiting: {
-    tone: "quiet", label: "等你启动 Codex",
+    tone: "quiet", label: "等待启动 Codex",
     meaning: "线路已经测通，还没看到 Codex 在运行。Guardian 会继续检查线路。",
     action: "需要用时，点浮窗里的「启动 Codex」。从原来的快捷方式打开，不一定会用上这条线路。",
   },
@@ -36,14 +36,14 @@ const guardianStates = {
     action: "可以继续用。只有找到更快、更稳的线路，并且满足换线条件时才会换，不代表已经切换。",
   },
   retry: {
-    tone: "warn", label: "没连上，正在重试",
+    tone: "warn", label: "正在重新检测",
     meaning: "刚才没能测通当前线路或本机入口，或者所有线路都试过了，暂时还没找到能用的。",
     action: "先等自动重试。一次测试失败不代表对话断了；连续失败时会尝试备用线路。",
   },
   failed: {
-    tone: "bad", label: "线路都没连上",
+    tone: "bad", label: "暂无可用线路",
     meaning: "订阅里的每条线路都连续测试失败至少 3 次。这不代表整台电脑都断网了。",
-    action: "先看电脑能不能上网，再到「订阅」点「更新」。如果还是不行，检查订阅是否到期。",
+    action: "先看电脑能不能上网，再到「线路管理」点「更新」。如果还是不行，检查订阅是否到期。",
   },
   checking: {
     tone: "warn", label: "正在核对连接",
@@ -71,14 +71,14 @@ const guardianStates = {
     action: "先确认电脑能上网。一直查不到时，请检查服务商域名和电脑的 DNS 设置。",
   },
   preparing: {
-    tone: "quiet", label: "正在找可用线路",
+    tone: "quiet", label: "正在选择线路",
     meaning: "还在准备和测试线路。选好线路后，还要确认本机入口也能连通。",
     action: "等检查完成。刚启动、切换网络或电脑从睡眠中唤醒时，可能需要多等一会儿。",
   },
   off: {
-    tone: "quiet", label: "还没开启守护",
+    tone: "quiet", label: "未开启优化",
     meaning: "订阅已保存，但 Guardian 现在没有为 Codex 提供专属线路。",
-    action: "点「开启守护」。已经在跑的任务不会自动切过来，等它结束后再从浮窗启动 Codex。",
+    action: "点「开启优化」。已经在跑的任务不会自动切过来，等它结束后再从浮窗启动 Codex。",
   },
   empty: {
     tone: "quiet", label: "还没添加订阅",
@@ -92,7 +92,7 @@ const guardianStates = {
   },
   missing: {
     tone: "warn", label: "缺少线路组件",
-    meaning: "找不到负责连接线路的 mihomo.exe，守护暂时无法启动。",
+    meaning: "找不到负责连接线路的 mihomo.exe，暂时无法开启优化。",
     action: "请完整解压便携包，确认 mihomo.exe 和主程序在同一文件夹，不用单独打开它。",
   },
   alert: {

@@ -99,7 +99,7 @@ fn main() {
                 .text("show", "显示浮窗")
                 .text("guide", "使用说明")
                 .separator()
-                .text("exit", "停止专属代理并退出")
+                .text("exit", "停止优化并退出")
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())

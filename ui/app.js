@@ -10,11 +10,12 @@ const btn = (cmd, icon, title, text = "", cls = "", attrs = "") =>
   `<button type="button" class="${cls}" data-cmd="${cmd}" aria-label="${esc(title)}" title="${esc(title)}" ${attrs}>${icons[icon] || ""}${esc(text)}</button>`;
 const titles = {
   home: "Codex Guardian",
-  feeds: "订阅",
+  feeds: "线路管理",
   check: "连接详情",
-  proxy: "代理详情",
-  events: "最近记录",
+  proxy: "网络详情",
+  events: "优化记录",
 };
+const delayTip = "当前线路到模型服务商的测试延迟，不包含模型思考时间";
 let s,
   page = "home",
   topmost = true,
@@ -157,23 +158,23 @@ document.addEventListener("click", (e) => {
     case "remove":
       return modal(
         "删除订阅？",
-        `<p>将从本机移除「${esc(s.feeds[i].label)}」及其线路。${s.feeds.length === 1 ? "守护也会停止。" : ""}</p>`,
+        `<p>将从本机移除「${esc(s.feeds[i].label)}」及其线路。${s.feeds.length === 1 ? "网络优化也会停止。" : ""}</p>`,
         () => send(op, i),
         "删除",
       );
     case "start":
       return modal(
-        "开启 Codex 守护？",
-        "<p>不改 Windows 系统代理。开启后会持续测试服务商的网络延迟。</p><p>已打开的 Codex 不会被接管。请等任务结束后从浮窗启动 Codex。</p>",
+        "开启网络优化？",
+        "<p>只为从浮窗启动的 Codex 提供专属代理，不改 Windows 系统代理。</p><p>已打开的 Codex 不受影响。请等任务结束后，再从浮窗启动 Codex。</p>",
         () => send(op),
         "确认开启",
       );
     case "pause":
       return modal(
-        "暂停守护？",
-        "<p>专属入口会关闭，正在使用它的 Codex 可能断线，不会自动换回原网络。</p>",
+        "停止优化？",
+        "<p>停止后会关闭专属代理。正在使用它的 Codex 可能断线，不会自动换回原网络。</p>",
         () => send(op),
-        "确认暂停",
+        "确认停止",
       );
     case "launch":
       return send(op);
@@ -196,7 +197,7 @@ function hint(id) {
     case "dns": return "已暂停测速，请检查网络和域名";
     case "busy": return "保留当前线路，等一分钟再测";
     case "checking": return s.unobserved ? "暂时读不到连接信息" : "正在检查本机入口";
-    case "failed": return "请检查网络，或到订阅页更新线路";
+    case "failed": return "请检查网络，或到「线路管理」更新";
     case "retry": return "刚才没测通，正在重新检查";
     case "old": return "等下次连接时再用新线路";
     case "preparing": return `已检查 ${s.lane.tested} / ${s.lane.total} 条线路`;
@@ -223,8 +224,8 @@ function home(id) {
   const l = s.lane;
   const detail = id === "active" && !s.diagnostics.previousRoute && l.node
     ? `${l.node} · ${s.provider}` : hint(id);
-  return `<div class="home"><div class="state">${state}<small>服务商网络延迟</small></div>
-    <div class="measure"><div class="number">${l.delay ?? "--"}<small>毫秒</small></div><canvas aria-label="最近测试延迟" role="img"></canvas></div>
+  return `<div class="home"><div class="state">${state}<small title="${delayTip}">网络延迟</small></div>
+    <div class="measure" title="${delayTip}"><div class="number">${l.delay ?? "--"}<small>毫秒</small></div><canvas aria-label="${delayTip}" role="img"></canvas></div>
     <button data-cmd="goto:check" class="route" title="${esc(detail)} · 连接详情" aria-label="连接详情">${icons.radio}<span class="cut">${esc(detail)}</span>${icons["chevron-right"]}</button></div>`;
 }
 function row(title, small, tool = "") {
@@ -273,7 +274,7 @@ function check(id) {
       reason,
       btn("retry", "refresh-cw", "重新检查", "", "", s.running && !s.backoff && s.dns && s.provider ? "" : "disabled"),
     ) +
-    `<button class="route proxy-link" data-cmd="goto:proxy" aria-label="代理详情" title="代理详情">${icons.radio}<span class="cut">${esc(proxySummary())}</span>${icons["chevron-right"]}</button>`
+    `<button class="route proxy-link" data-cmd="goto:proxy" aria-label="${titles.proxy}" title="${titles.proxy}">${icons.radio}<span class="cut">${esc(proxySummary())}</span>${icons["chevron-right"]}</button>`
   );
 }
 function proxySummary() {
@@ -307,12 +308,16 @@ function proxy() {
 function clock(t) {
   return new Date(t * 1000).toLocaleTimeString("zh-CN", { hour12: false });
 }
+const legacyEvents = new Map([
+  ["已开启守护，正在准备 Codex 专属线路。", "已开启优化，正在为 Codex 选择线路。"],
+  ["专属入口已关闭。通过这里启动的 Codex 可能断线。", "已停止优化。使用专属代理的 Codex 可能断线。"],
+]);
 function events() {
   return (
     s.history
       .map(
         ([t, msg]) =>
-          `<div class="event"><time>${clock(t)}</time><span>${esc(msg)}</span></div>`,
+          `<div class="event"><time>${clock(t)}</time><span>${esc(legacyEvents.get(msg) ?? msg)}</span></div>`,
       )
       .join("") || `<div class="empty">${icons.history}<h2>还没有记录</h2></div>`
   );
@@ -389,7 +394,7 @@ function render() {
     const { label, tone } = guardianStates[alert ? "alert" : id];
     html(
       "#pill",
-      `${icons.activity}<div class="grow status ${tone}">${label}</div><strong title="测试延迟">${s.lane.delay ?? "--"}<span class="unit">ms</span></strong>${btn("expand", "chevron-down", "展开浮窗")}`,
+      `${icons.activity}<div class="grow status ${tone}">${label}</div><strong title="${delayTip}">${s.lane.delay ?? "--"}<span class="unit">ms</span></strong>${btn("expand", "chevron-down", "展开浮窗")}`,
     );
     return;
   }
@@ -426,7 +431,7 @@ function render() {
   const action = s.enabled
     ? launch
       ? btn("launch", "play", "启动 Codex", "启动 Codex", "primary")
-      : btn("pause", "pause", "暂停守护", "暂停守护", "subtle")
+      : btn("pause", "square", "停止优化", "停止优化", "subtle")
     : !s.feeds.length
       ? btn(
           "add",
@@ -439,15 +444,15 @@ function render() {
       : btn(
           "start",
           "play",
-          "开启守护",
-          "开启守护",
+          "开启优化",
+          "开启优化",
           "primary",
           s.core ? "" : "disabled",
         );
   html(
     "footer",
     show
-      ? `<div class="group">${btn("goto:feeds", "link-2", "订阅")}${btn("goto:events", "history", "最近记录")}${launch ? btn("pause", "pause", "暂停守护") : ""}</div>${action}`
+      ? `<div class="group">${btn("goto:feeds", "link-2", titles.feeds)}${btn("goto:events", "history", titles.events)}${launch ? btn("pause", "square", "停止优化") : ""}</div>${action}`
       : "",
   );
   draw();
@@ -469,7 +474,7 @@ async function poll() {
       widget("settle");
     }
   } catch (e) {
-    error = "暂时无法读取守护状态";
+    error = "暂时无法读取网络状态";
     if (s) render();
     console.error(e);
   }

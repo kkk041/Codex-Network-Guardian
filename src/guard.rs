@@ -26,7 +26,7 @@ struct Store {
 impl Store {
     fn load() -> R<Self> {
         let path = win::root().join("focus.bin");
-        let legacy = !path.try_exists().map_err(|_| "无法检查守护设置。")?;
+        let legacy = !path.try_exists().map_err(|_| "无法检查优化设置。")?;
         let path = if legacy {
             win::root().join("settings.bin")
         } else {
@@ -976,7 +976,7 @@ impl Guard {
                     "pause" if self.db.enabled => {
                         self.stop()?;
                         self.db.enabled = false;
-                        self.log("专属入口已关闭。通过这里启动的 Codex 可能断线。");
+                        self.log("已停止优化。使用专属代理的 Codex 可能断线。");
                     }
                     "start" if !self.db.enabled => {
                         if self.cfg.is_empty() {
@@ -991,7 +991,7 @@ impl Guard {
                             return Err(e);
                         }
                         self.retry = 0;
-                        self.log("已开启守护，正在准备 Codex 专属线路。");
+                        self.log("已开启优化，正在为 Codex 选择线路。");
                     }
                     "pause" | "start" => (),
                     "launch" => {

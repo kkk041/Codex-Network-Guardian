@@ -158,7 +158,7 @@ pub fn enter(silent: bool) -> Option<Instance> {
     // send an exit request while their proxy is in use without explicit consent.
     if !silent && dir.join("restore.dat").exists() && win::Original::read().is_ok_and(|p| p.owned())
         && read_message(&dir.join("instance.version")).is_none_or(|(v,_)| v < version)
-        && dialog("旧版 Guardian 还在管理网络。升级会换回原来的网络，正在进行的对话或下载可能中断。新版只优化 Codex，需要重新开启守护。\n\n现在升级吗？选「否」可继续使用旧版。", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
+        && dialog("旧版 Guardian 还在管理网络。升级会换回原来的网络，正在进行的对话或下载可能中断。新版只优化 Codex，需要重新开启优化。\n\n现在升级吗？选「否」可继续使用旧版。", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES {
         return None;
     }
     loop {

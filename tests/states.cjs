@@ -18,6 +18,15 @@ function status({ lane, diagnostics, ...overrides } = {}, now = 100) {
   }, now);
 }
 
+test('the widget names connection, standby and optimization states consistently', () => {
+  const labels = {
+    active: '连接正常', idle: '线路待命中', waiting: '等待启动 Codex',
+    first: '等待首次连接', preparing: '正在选择线路', slow: '正在优化线路',
+    retry: '正在重新检测', failed: '暂无可用线路', off: '未开启优化',
+  };
+  for (const [id, label] of Object.entries(labels)) assert.equal(guardianStates[id].label, label);
+});
+
 test('only a confirmed route turns idle, starting at 30 seconds', () => {
   assert.equal(status({}, 129), 'active');
   assert.equal(status({}, 130), 'idle');
