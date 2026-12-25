@@ -71,6 +71,14 @@ struct Quality {
     checks: u32,
     passes: u32,
     updated: u64,
+    #[serde(default)]
+    median: u64,
+    #[serde(default)]
+    p95: u64,
+    #[serde(default)]
+    jitter: u64,
+    #[serde(default)]
+    score: u32,
 }
 impl Quality {
     fn record(&mut self, passed: bool, t: u64) {
@@ -145,17 +153,37 @@ impl Node {
         } else {
             (5. * self.samples.iter().filter(|x| x.0).count() as f64 / total
                 + 50. * success
-                + 25. / (1. + self.jitter as f64 / 100.)
-                + 10. / (1. + avg / 400.)
-                + self.quality.weight())
+                + 15. / (1. + self.jitter as f64 / 100.)
+                + 20. / (1. + avg / 400.)
+                + self.quality.weight()
+                - if delays.len() == 1 { 6. } else { 0. }
+                - if self.slow() { 10. } else { 0. })
             .round() as u32
         };
+        self.quality.score = self.score;
+        if !delays.is_empty() {
+            let mut sorted = delays;
+            sorted.sort_unstable();
+            self.quality.median = sorted[sorted.len() / 2];
+            self.quality.p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+            self.quality.jitter = self.jitter;
+        }
+    }
+    fn slow(&self) -> bool {
+        self.samples.len() >= 3
+            && self
+                .samples
+                .iter()
+                .rev()
+                .take(3)
+                .all(|s| s.1.is_some_and(|d| d >= 1000))
     }
     fn good(&self, t: u64) -> bool {
         self.delay.is_some() && t >= self.quarantine && t.saturating_sub(self.last) < 180
     }
     fn ready(&self, t: u64) -> bool {
         self.good(t)
+            && !self.slow()
             && self.samples.len() >= 5
             && self.ok >= 90
             && self.samples.iter().rev().take(3).all(|s| s.1.is_some())
@@ -194,6 +222,63 @@ impl Refresh {
         self.next = t + self.delay;
     }
 }
+fn decide(
+    nodes: &[Node],
+    current: Option<usize>,
+    t: u64,
+    switched: u64,
+    active: bool,
+) -> (Option<usize>, &'static str) {
+    let slow = current.is_some_and(|i| nodes[i].good(t) && nodes[i].slow());
+    let best = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.good(t))
+        .filter(|(_, n)| !slow || current.is_some_and(|i| n.delay < nodes[i].delay))
+        .max_by_key(|(_, n)| {
+            (
+                n.ready(t),
+                n.samples
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .filter(|s| s.1.is_some())
+                    .count(),
+                n.score,
+                std::cmp::Reverse(n.delay),
+            )
+        })
+        .map(|(i, _)| i);
+    let Some(i) = current else {
+        return (best, "正在找能用的线路");
+    };
+    let cur = &nodes[i];
+    if cur.fail >= 3 || cur.quarantine > t {
+        return (best, "连续失败，正在找备用线路");
+    }
+    if cur.fail > 0 || !cur.good(t) {
+        return (current, "正在复测当前线路");
+    }
+    let better = best.is_some_and(|b| nodes[b].ready(t) && nodes[b].score >= cur.score + 5);
+    if !better {
+        return (
+            current,
+            if slow {
+                "连续偏慢，正在复测备用线路"
+            } else {
+                "暂无明显更稳的线路"
+            },
+        );
+    }
+    if active {
+        return (current, "有更优线路，等传输空闲");
+    }
+    if t.saturating_sub(switched) < if slow { 120 } else { 300 } {
+        return (current, "刚选过线路，先观察一下");
+    }
+    (best, "正在为新连接换线")
+}
+#[cfg(test)]
 fn choose(
     nodes: &[Node],
     current: Option<usize>,
@@ -201,32 +286,45 @@ fn choose(
     switched: u64,
     active: bool,
 ) -> Option<usize> {
-    let best = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.good(t))
-        .max_by_key(|(_, n)| (n.ready(t), n.score, std::cmp::Reverse(n.delay)))
-        .map(|(i, _)| i);
-    let Some(i) = current else { return best };
-    let cur = &nodes[i];
-    if cur.fail >= 3 || cur.quarantine > t {
-        return best;
-    }
-    if active || cur.fail > 0 || t.saturating_sub(switched) < 300 {
-        return current;
-    }
-    best.filter(|&b| nodes[b].ready(t) && nodes[b].score >= cur.score + 5)
-        .or(current)
+    decide(nodes, current, t, switched, active).0
 }
-
 // Short gaps between turns, failed control queries and app starts aren't idle.
 #[derive(Default)]
 struct Activity {
     count: Option<usize>,
     idle_since: Option<u64>,
     last_seen: Option<u64>,
+    flows: Vec<(String, u64, u64)>,
+    sampled: Option<u64>,
+    quiet_since: Option<u64>,
 }
 impl Activity {
+    // A quiet tunnel permits changing the selector, never replacing the kernel.
+    fn sample(&mut self, traffic: Option<&core::Traffic>, t: u64) {
+        let gap = self.sampled.is_none_or(|last| t < last || t - last > 3);
+        if gap {
+            self.idle_since = None;
+        }
+        self.observe(traffic.map(|s| s.busy), t);
+        let Some(s) = traffic
+            .filter(|s| s.flows.len() == s.busy && !s.flows.windows(2).any(|f| f[0].0 == f[1].0))
+        else {
+            self.sampled = None;
+            self.quiet_since = None;
+            return;
+        };
+        if gap || self.flows != s.flows {
+            self.quiet_since = Some(t);
+            self.flows.clone_from(&s.flows);
+        }
+        self.sampled = Some(t);
+    }
+    fn transferring(&self, t: u64) -> bool {
+        self.sampled != Some(t)
+            || self
+                .quiet_since
+                .is_none_or(|since| t.saturating_sub(since) < 20)
+    }
     fn observe(&mut self, count: Option<usize>, t: u64) {
         self.count = count;
         if count == Some(0) {
@@ -260,6 +358,8 @@ pub struct Bridge {
 #[derive(Default)]
 struct Lane {
     nodes: Vec<Node>,
+    started: Option<u64>,
+    reason: &'static str,
     current: Option<usize>,
     switched: u64,
     inflight: HashSet<usize>,
@@ -309,8 +409,12 @@ impl Lane {
             return None;
         }
         let current = self.current?;
-        if traffic?.confirmed.contains(&current) {
+        let routes = &traffic?.confirmed;
+        if routes.contains(&current) {
             return Some(t);
+        }
+        if !routes.is_empty() {
+            return None;
         }
         previous.filter(|&at| at <= t && t - at < 30)
     }
@@ -329,7 +433,7 @@ impl Lane {
         *self = Self {
             nodes,
             current,
-            switched: t,
+            switched: if current.is_some() { t } else { 0 },
             ..Self::default()
         };
         if running {
@@ -340,6 +444,18 @@ impl Lane {
         self.pending = (0..self.nodes.len())
             .filter(|i| !self.inflight.contains(i))
             .collect();
+        // Interleave six sections of the subscription instead of testing one region first.
+        let stride = self.nodes.len().div_ceil(6).max(1);
+        self.pending.make_contiguous().sort_by_key(|&i| {
+            let q = &self.nodes[i].quality;
+            (
+                std::cmp::Reverse(q.score),
+                q.p95,
+                q.jitter,
+                i % stride,
+                i / stride,
+            )
+        });
         if let Some(i) = self.current.filter(|i| !self.inflight.contains(i)) {
             self.pending.retain(|&j| j != i);
             self.pending.push_front(i);
@@ -351,6 +467,9 @@ impl Lane {
     fn snapshot(&self, t: u64) -> Value {
         let current = self.current.map(|i| &self.nodes[i]);
         json!({"node":current.map(|n|&n.name),"delay":current.filter(|n|n.good(t)).and_then(|n|n.delay),
+            "reason":self.reason,"slow":current.is_some_and(|n|n.good(t)&&n.slow()),
+            "backups":self.nodes.iter().enumerate().filter(|(i,n)|Some(*i)!=self.current && n.ready(t)).count(),
+            "quality":current.filter(|n|!n.samples.is_empty()).map(|n|json!({"score":n.score,"jitter":n.jitter,"ok":n.ok,"count":n.samples.len(),"median":n.quality.median,"p95":n.quality.p95})),
             "last":current.map(|n|n.last),"total":self.nodes.len(),"tested":self.nodes.iter().filter(|n|n.last>0).count(),
             "available":self.nodes.iter().filter(|n|n.good(t)).count(),"verified":self.live(t)&&self.entry.valid(t),
             "retrying":self.entry.failures>0||current.is_some_and(|n|n.fail>0),"trend":self.trend,
@@ -362,6 +481,7 @@ impl Lane {
         }
         let n = &mut self.nodes[i];
         let old = n.delay;
+        let was_slow = n.slow();
         n.record(reach, ms, t);
         if self.current != Some(i) {
             return None;
@@ -372,6 +492,9 @@ impl Lane {
         }
         self.verify = false;
         let id = format!("线路 #{}", i + 1);
+        if !was_slow && n.slow() {
+            return Some(format!("{id} 连续 3 次超过或达到 1 秒，正在复测备用线路。"));
+        }
         if ms.is_some() {
             return self.outage.take().map(|start| {
                 format!(
@@ -391,22 +514,59 @@ impl Lane {
         let last = old.map_or(String::new(), |d| format!("上次用时 {d} 毫秒。"));
         Some(format!("{id} {why}，正在重试。{last}"))
     }
+    fn candidate(&mut self, t: u64, busy: bool) -> Option<usize> {
+        if self.entry.failures > 0
+            && self
+                .current
+                .is_some_and(|i| self.nodes[i].fail < 3 && self.nodes[i].quarantine <= t)
+        {
+            self.reason = "正在重试专属入口";
+            return self.current;
+        }
+        let (next, reason) = decide(&self.nodes, self.current, t, self.switched, busy);
+        self.reason = reason;
+        if self.current.is_none()
+            && self.switched == 0
+            && t.saturating_sub(*self.started.get_or_insert(t)) < 12
+        {
+            let tested = self.nodes.iter().filter(|n| n.last != 0).count();
+            let mut good: Vec<_> = self.nodes.iter().filter(|n| n.good(t)).collect();
+            good.sort_by_key(|n| std::cmp::Reverse((!n.slow(), n.score)));
+            let pending = good
+                .iter()
+                .take(3)
+                .any(|n| n.samples.iter().rev().nth(1).is_none_or(|s| s.1.is_none()));
+            if tested < self.nodes.len().min(12) || pending {
+                self.reason = "正在分批比较并复测线路";
+                return None;
+            }
+        }
+        next
+    }
     fn select(&mut self, api: &core::Api, t: u64, busy: bool) -> R<Option<String>> {
-        let next = choose(&self.nodes, self.current, t, self.switched, busy);
+        let next = self.candidate(t, busy);
         if next == self.current {
             return Ok(None);
         }
+        let name = next.map_or_else(|| "REJECT".into(), |i| format!("N{i}"));
+        if let Err(e) = api.select(&name) {
+            self.reason = "没能切换，稍后再试";
+            return Err(e);
+        }
         let msg = if let Some(i) = next {
-            api.select(&format!("N{i}"))?;
             format!("选了线路 #{}，正在确认能否连通。", i + 1)
         } else {
-            api.select("REJECT")?;
             "暂时没有能用的线路，正在继续找。".into()
         };
         self.changed_node(next, t);
         Ok(Some(msg))
     }
     fn changed_node(&mut self, next: Option<usize>, t: u64) {
+        self.reason = if next.is_some() {
+            "正在确认新线路"
+        } else {
+            "正在找备用线路"
+        };
         self.entry = EntryCheck::default();
         self.outage = None;
         self.trend.clear();
@@ -418,12 +578,16 @@ impl Lane {
         }
     }
     fn warning(&self) -> bool {
-        self.current.is_none_or(|i| self.nodes[i].fail > 0)
+        self.entry.failures > 0
+            || self
+                .current
+                .is_none_or(|i| self.nodes[i].fail > 0 || self.nodes[i].slow())
     }
     fn due(&self, t: u64, saver: bool) -> VecDeque<usize> {
         let mut order: Vec<_> = (0..self.nodes.len()).collect();
         order.sort_by_key(|&i| {
-            std::cmp::Reverse((self.nodes[i].delay.is_some(), self.nodes[i].score))
+            let n = &self.nodes[i];
+            std::cmp::Reverse((n.good(t), !n.slow(), n.score))
         });
         let mut due = vec![];
         let mut backup = 0;
@@ -445,11 +609,21 @@ impl Lane {
             if n.quarantine > t {
                 continue;
             }
-            if !self.pending.is_empty() && !(current || warning && rank < 3) {
+            let build_backup =
+                !current && rank < 3 && n.good(t) && !n.slow() && n.samples.len() < 5;
+            if !self.pending.is_empty() && !(current || rank < 3 && n.good(t)) {
                 continue;
             }
             let freq = interval(current, warning, rank, saver, n.fail > 0);
-            let freq = if self.current.is_none() {
+            let freq = if build_backup {
+                if self.current.is_none() {
+                    2
+                } else {
+                    5
+                }
+            } else if current && warning {
+                freq.min(5)
+            } else if self.current.is_none() {
                 freq.min(30)
             } else {
                 freq
@@ -712,15 +886,19 @@ impl Guard {
         self.log("已检查并保存订阅。");
         Ok(())
     }
-    fn active_connections(&self) -> bool {
-        self.k.is_some() && self.activity.busy(now())
-    }
     fn safe_to_replace(&mut self) -> bool {
         if self.k.is_none() {
             return true;
         }
         let t = now();
-        if self.activity.busy(t) {
+        if self.launching
+            || t < self.launch_until
+            || self.activity.busy(t)
+            || self
+                .activity
+                .sampled
+                .is_none_or(|last| t < last || t - last > 3)
+        {
             return false;
         }
         // Recheck the actual tunnels before destroying the old kernel. The last
@@ -1030,14 +1208,20 @@ impl Guard {
             self.lane.scan();
             self.error.clear();
         }
-        if t.saturating_sub(self.last_save) >= 180 {
+        if t.saturating_sub(self.last_save) >= 60 {
             self.save_quality();
         }
         let kernel = self.k.as_ref().unwrap();
         let api = kernel.api.clone();
         self.diagnostics = diagnostics::snapshot(apps.as_ref(), win::PORT, Some(kernel.pid()));
         let sample = api.connections(&self.diagnostics["sources"], self.provider.target());
-        self.activity.observe(sample.as_ref().map(|s| s.busy), t);
+        self.activity.sample(sample.as_ref(), t);
+        let previous_route = |current| {
+            json!(sample
+                .as_ref()
+                .is_some_and(|s| s.confirmed.iter().any(|&i| Some(i) != current)))
+        };
+        self.diagnostics["previousRoute"] = previous_route(self.lane.current);
         self.confirmed = self.lane.confirmation(
             self.confirmed,
             sample.as_ref(),
@@ -1062,11 +1246,12 @@ impl Guard {
         if self.dns != Some(true) || t < self.backoff || self.diagnostics["entry"] != true {
             return Ok(());
         }
-        let busy = self.active_connections();
+        let busy = self.launching || t < self.launch_until || self.activity.transferring(t);
         if let Some(msg) = self.lane.select(&api, t, busy)? {
             self.confirmed = None;
             self.log(msg);
         }
+        self.diagnostics["previousRoute"] = previous_route(self.lane.current);
         if self.lane.live(t) && self.lane.entry.valid(t) {
             self.refresh = Refresh::default();
         }
@@ -1107,8 +1292,16 @@ impl Guard {
             6
         };
         let mut due = lane.due(t, self.saver);
-        for _ in lane.inflight.len()..limit {
-            let Some(i) = due.pop_front().or_else(|| lane.pending.pop_front()) else {
+        for slot in lane.inflight.len()..limit {
+            // Reserve one slot for untested nodes, unless the current route needs a check.
+            let pending_first = slot + 1 == limit
+                && !lane.pending.is_empty()
+                && due.front().copied() != lane.current;
+            let Some(i) = (if pending_first {
+                lane.pending.pop_front()
+            } else {
+                due.pop_front().or_else(|| lane.pending.pop_front())
+            }) else {
                 break;
             };
             if !lane.inflight.insert(i) {
@@ -1214,6 +1407,7 @@ mod tests {
         let mut traffic = core::Traffic {
             busy: 3,
             confirmed: vec![0],
+            ..Default::default()
         };
         assert_eq!(lane.confirmation(None, Some(&traffic), true, 100), None);
         traffic.confirmed.push(1);
@@ -1221,6 +1415,8 @@ mod tests {
         assert_eq!(at, Some(100));
         assert_eq!(lane.confirmation(at, Some(&traffic), false, 101), None);
         assert_eq!(lane.confirmation(at, None, true, 102), None);
+        traffic.confirmed.pop();
+        assert_eq!(lane.confirmation(at, Some(&traffic), true, 103), None);
         traffic.confirmed.clear();
         assert_eq!(lane.confirmation(at, Some(&traffic), true, 129), at);
         assert_eq!(lane.confirmation(at, Some(&traffic), true, 130), None);
@@ -1323,6 +1519,145 @@ mod tests {
         n.record(true, Some(150), 4);
         assert_eq!(n.jitter, 0);
         assert!(!n.ready(4));
+    }
+    #[test]
+    fn idle_tunnel_allows_selection_but_not_replacement() {
+        let mut a = Activity::default();
+        let mut s = core::Traffic {
+            busy: 1,
+            flows: vec![("id".into(), 1, 2)],
+            ..Default::default()
+        };
+        for t in 1..=21 {
+            a.sample(Some(&s), t);
+        }
+        assert!(!a.transferring(21) && a.busy(21));
+        s.flows[0].2 += 1;
+        a.sample(Some(&s), 22);
+        assert!(a.transferring(22));
+        for t in 23..=42 {
+            a.sample(Some(&s), t);
+        }
+        s.flows[0].0 = "next".into();
+        a.sample(Some(&s), 43);
+        assert!(a.transferring(43));
+        s.flows.clear();
+        a.sample(Some(&s), 44);
+        assert!(a.sampled.is_none());
+        let empty = core::Traffic::default();
+        for t in 45..=65 {
+            a.sample(Some(&empty), t);
+        }
+        assert!(!a.busy(65));
+        a.sample(Some(&empty), 70);
+        assert!(a.busy(70) && a.transferring(70));
+        a.sample(None, 71);
+        assert!(a.busy(71) && a.transferring(71));
+    }
+    #[test]
+    fn first_choice_waits_for_multiple_batches_and_rechecks() {
+        let mut lane = Lane {
+            nodes: vec![Node::default(); 18],
+            ..Default::default()
+        };
+        lane.scan();
+        assert_eq!(
+            lane.pending.iter().take(6).copied().collect::<Vec<_>>(),
+            [0, 3, 6, 9, 12, 15]
+        );
+        for n in &mut lane.nodes[..6] {
+            n.record(true, Some(200), 100);
+        }
+        assert_eq!(lane.candidate(100, false), None);
+        for n in &mut lane.nodes[6..12] {
+            n.record(true, Some(50), 101);
+        }
+        assert_eq!(lane.candidate(101, false), None);
+        for i in lane.due(103, false) {
+            lane.nodes[i].record(true, Some(50), 103);
+        }
+        assert!(lane.candidate(103, false).unwrap() >= 6);
+    }
+    #[test]
+    fn selection_timeout_does_not_block_failover() {
+        let mut lane = Lane {
+            nodes: vec![Node::default(); 2],
+            ..Default::default()
+        };
+        lane.nodes[0].record(true, Some(60), 100);
+        assert_eq!(lane.candidate(100, false), None);
+        assert_eq!(lane.candidate(112, false), Some(0));
+        lane.changed_node(Some(0), 112);
+        for _ in 0..3 {
+            lane.nodes[0].record(false, None, 113);
+        }
+        assert_eq!(lane.candidate(113, true), None);
+        lane.changed_node(None, 113);
+        lane.nodes[1].record(true, Some(55), 114);
+        assert_eq!(lane.candidate(114, true), Some(1));
+    }
+    #[test]
+    fn build_three_backups_during_scan() {
+        let mut lane = Lane {
+            nodes: vec![Node::default(); 10],
+            current: Some(0),
+            pending: (4..10).collect(),
+            ..Default::default()
+        };
+        for n in &mut lane.nodes[..4] {
+            n.record(true, Some(100), 100);
+        }
+        for t in [105, 110, 115, 120] {
+            for i in lane.due(t, false) {
+                lane.nodes[i].record(true, Some(100), t);
+            }
+        }
+        assert_eq!(lane.snapshot(120)["backups"], 3);
+    }
+    #[test]
+    fn slower_top_score_does_not_hide_a_faster_backup() {
+        let mut nodes = vec![Node::default(); 3];
+        for (index, delay) in [1100, 1200, 150].into_iter().enumerate() {
+            for _ in 0..4 {
+                nodes[index].record(true, Some(if index == 0 { 1100 } else { 100 }), 210);
+            }
+            nodes[index].record(true, Some(delay), 215);
+            nodes[index].score = [65, 95, 85][index];
+        }
+        assert_eq!(decide(&nodes, Some(0), 220, 100, false).0, Some(2));
+        assert_eq!(decide(&nodes[..2], Some(0), 220, 100, false).0, Some(0));
+    }
+    #[test]
+    fn slow_requires_three_samples_and_a_proven_faster_route() {
+        let mut lane = Lane {
+            nodes: vec![Node::default(); 2],
+            current: Some(0),
+            switched: 100,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            lane.nodes[1].record(true, Some(100), 215);
+        }
+        for d in [1200, 55, 1000, 1100] {
+            lane.nodes[0].record(true, Some(d), 215);
+        }
+        assert!(!lane.nodes[0].slow());
+        lane.nodes[0].record(true, Some(1000), 216);
+        assert!(lane.nodes[0].slow());
+        assert_eq!(lane.candidate(220, false), Some(0));
+        lane.nodes[1].record(true, Some(90), 217);
+        assert_eq!(lane.candidate(219, false), Some(0));
+        assert_eq!(lane.candidate(220, true), Some(0));
+        assert!(lane.reason.contains("空闲"));
+        assert_eq!(lane.candidate(220, false), Some(1));
+        lane.entry.failures = 1;
+        assert_eq!(lane.candidate(221, false), Some(0));
+    }
+    #[test]
+    fn legacy_quality_has_no_fabricated_latency() {
+        let q: Quality =
+            serde_json::from_value(json!({"checks":10,"passes":9,"updated":100})).unwrap();
+        assert_eq!((q.score, q.median, q.p95, q.jitter), (0, 0, 0, 0));
     }
     #[test]
     fn cooldown_and_failover() {

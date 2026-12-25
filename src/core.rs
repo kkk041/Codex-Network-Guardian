@@ -49,6 +49,7 @@ pub struct Api {
 pub struct Traffic {
     pub busy: usize,
     pub confirmed: Vec<usize>,
+    pub flows: Vec<(String, u64, u64)>,
 }
 fn number(v: &Value) -> Option<u16> {
     v.as_u64()
@@ -77,6 +78,13 @@ fn summarize(v: &Value, sources: &Value, target: Option<&Target>) -> Option<Traf
             continue;
         }
         traffic.busy += 1;
+        if let (Some(id), Some(up), Some(down)) = (
+            row["id"].as_str().filter(|s| !s.is_empty()),
+            row["upload"].as_u64(),
+            row["download"].as_u64(),
+        ) {
+            traffic.flows.push((id.to_owned(), up, down));
+        }
         let Some(t) = target else { continue };
         let m = &row["metadata"];
         let Some(port) = number(&m["sourcePort"]) else {
@@ -107,6 +115,7 @@ fn summarize(v: &Value, sources: &Value, target: Option<&Target>) -> Option<Traf
             traffic.confirmed.push(id);
         }
     }
+    traffic.flows.sort_unstable();
     Some(traffic)
 }
 impl Api {
@@ -370,7 +379,8 @@ mod tests {
             inspect(row.clone()),
             Traffic {
                 busy: 1,
-                confirmed: vec![4]
+                confirmed: vec![4],
+                ..Default::default()
             }
         );
         for (key, value) in [
@@ -394,7 +404,8 @@ mod tests {
                 inspect(r),
                 Traffic {
                     busy: 1,
-                    confirmed: vec![]
+                    confirmed: vec![],
+                    ..Default::default()
                 }
             );
         }
@@ -574,13 +585,10 @@ mod tests {
                     stream.peer_addr().unwrap().port(),
                     Some(k.pid()),
                 );
-                assert_eq!(
-                    k.api.connections(&diag["sources"], Some(&target)),
-                    Some(Traffic {
-                        busy: 1,
-                        confirmed: vec![0]
-                    })
-                );
+                let sample = k.api.connections(&diag["sources"], Some(&target)).unwrap();
+                assert_eq!(sample.busy, 1);
+                assert_eq!(sample.confirmed, vec![0]);
+                assert_eq!(sample.flows.len(), 1);
                 k.api.select("N1").unwrap();
                 assert_eq!(get("http://routing.invalid/"), "second");
             }
