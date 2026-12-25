@@ -167,18 +167,18 @@ document.addEventListener("click", (e) => {
     case "start":
       return modal(
         "开启 Codex 守护？",
-        "<p>线路验证通过后，Windows 系统代理会临时指向 127.0.0.1:17897。</p><p>只为识别到的 Codex 连接选线。其他应用沿用原网络，请保持原代理运行。</p>",
+        "<p>不改 Windows 系统代理。开启后会持续测试服务商的网络延迟。</p><p>已打开的 Codex 不会被接管。请等任务结束后从浮窗启动 Codex。</p>",
         () => send(op),
         "确认开启",
       );
     case "pause":
-      if (s.owned)
-        return modal(
-          "暂停守护？",
-          "<p>将换回原来的网络。正在进行的对话或下载可能中断。</p>",
-          () => send(op),
-          "确认暂停",
-        );
+      return modal(
+        "暂停守护？",
+        "<p>专属入口会关闭，正在使用它的 Codex 可能断线，不会自动换回原网络。</p>",
+        () => send(op),
+        "确认暂停",
+      );
+    case "launch":
       return send(op);
     case "startup":
       return send(op, !s.startup);
@@ -188,28 +188,39 @@ document.addEventListener("click", (e) => {
   }
 });
 function status() {
-  const l = s.lane,
-    d = s.diagnostics || {};
+  const l = s.lane;
   if (!s.core) return ["缺少组件", "warn"];
   if (!s.feeds.length) return [s.busy ? "正在添加" : "未添加订阅", "quiet"];
   if (!s.enabled) return ["守护未开启", "quiet"];
-  if (!s.codex) return [s.running ? "即将待机" : "等待 Codex", "quiet"];
-  if (s.owned && d.oldListening === false) return ["原代理已关闭", "warn"];
+  if (s.local || s.diagnostics?.viaSwitch) return ["检测到本机转发", "warn"];
+  if (!s.provider) return ["无法确认服务商", "warn"];
+  if (s.dns === false) return ["地址暂不可用", "warn"];
+  if (s.backoff) return ["服务商暂时繁忙", "warn"];
+  if (s.unobserved || (s.running && !s.diagnostics?.entry))
+    return ["正在重新检查", "warn"];
   if (l.retrying) return ["正在重试", "warn"];
-  if (!l.verified || !s.owned)
-    return [
-      l.tested === l.total && !l.available ? "暂无可用线路" : "正在检查线路",
-      "quiet",
-    ];
-  if (!d.entry || s.active === null) return ["正在确认连接", "quiet"];
-  if (d.viaSwitch) return ["检测到转发", "warn"];
-  if (s.active > 0)
-    return [
-      d.ports?.some((p) => p !== 17897) ? "部分已接入" : "Codex 已接入",
-      d.ports?.some((p) => p !== 17897) ? "warn" : "good",
-    ];
-  if (d.ports?.some((p) => p !== 17897)) return ["仍有旧连接", "warn"];
-  return ["线路已就绪", "quiet"];
+  if (!s.ready || !l.verified)
+    return l.total && l.tested === l.total && !l.available
+      ? ["暂无可用线路", "warn"]
+      : ["正在准备线路", "quiet"];
+  if (s.launching) return ["正在启动 Codex", "quiet"];
+  if (!s.codex) return ["线路已就绪", "quiet"];
+  const age = Date.now() / 1000 - s.confirmed;
+  if (s.confirmed && age >= 0 && age < 30)
+    return ["已确认服务商连接", "good"];
+  return ["等待 Codex 连接", "quiet"];
+}
+function hint(tone) {
+  if (s.local || s.diagnostics?.viaSwitch) return "无法确认本机转发后的出口";
+  if (!s.provider) return "请检查 Codex 的服务商配置";
+  if (s.dns === false) return "无法确认公网地址，已暂停测速";
+  if (s.backoff) return "保留当前线路，稍后再测";
+  if (tone === "good") return `最近确认 ${clock(s.confirmed)} · 当前线路`;
+  if (!s.ready) return `已检查 ${s.lane.tested} / ${s.lane.total} 条线路`;
+  if (s.launching) return "等待 Codex 打开";
+  if (!s.codex) return "专属入口已测通";
+  if (s.diagnostics?.ports?.includes(17897)) return "已连到入口，尚未确认服务商连接";
+  return "未确认接入，任务结束后从浮窗启动";
 }
 function home(label, tone) {
   const l = s.lane;
@@ -223,20 +234,9 @@ function home(label, tone) {
     );
   if (!s.enabled)
     return empty("shield-off", "守护未开启", `已保存 ${l.total} 条线路`);
-  if (!s.codex)
-    return empty(
-      "activity",
-      label,
-      s.running ? "暂时保留原有连接" : "打开 Codex 后自动检查线路",
-    );
-  const node = l.node || `已检查 ${l.tested} / ${l.total} 条线路`;
-  const detail =
-    s.diagnostics?.oldListening === false
-      ? "原代理不可用，其他应用可能断网"
-      : s.diagnostics?.viaSwitch
-        ? "CC Switch 的出口未确认"
-        : node;
-  return `<div class="home"><div class="state"><span class="status ${tone}">${label}</span><small>测试延迟</small></div>
+  const detail = s.ready && (tone === "good" || !s.codex) && l.node
+    ? `${l.node} · ${s.provider}` : hint(tone);
+  return `<div class="home"><div class="state"><span class="status ${tone}">${label}</span><small>服务商网络延迟</small></div>
     <div class="measure"><div class="number">${l.delay ?? "--"}<small>毫秒</small></div><canvas aria-label="最近测试延迟" role="img"></canvas></div>
     <button data-cmd="goto:check" class="route" title="${esc(detail)} · 连接详情" aria-label="连接详情">${icons.radio}<span class="cut">${esc(detail)}</span>${icons["chevron-right"]}</button></div>`;
 }
@@ -275,45 +275,18 @@ function feeds() {
   );
 }
 function check() {
-  const d = s.diagnostics || {},
-    l = s.lane;
-  const seen = s.lastSeen
-    ? `上次看到连接 ${clock(s.lastSeen)}`
-    : "暂时没看到 Codex 使用这条线路";
-  const hint = d.viaSwitch
-    ? "Codex 连到了 CC Switch，无法确认它的出口"
-    : s.owned && s.active > 0
-      ? `有 ${s.active} 条 Codex 连接正通过 Guardian`
-      : s.owned
-        ? seen
-        : "当前没有使用 Guardian 入口";
+  const [label, tone] = status();
+  const l = s.lane;
+  const provider = s.provider || (s.local ? "本机或内网" : "未知服务商");
   return (
-    row(status()[0], hint) +
+    row(label, hint(tone)) +
+    row(provider, s.inferred ? "根据默认配置推测" : "来自 Codex 配置") +
     row(
       l.node || "自动选线",
       `最近测通 ${l.available} / ${l.total} 条 · ${l.verified ? "入口已测通" : "入口尚未确认"}`,
-      btn(
-        "retry",
-        "refresh-cw",
-        "重新检查",
-        "",
-        "",
-        s.running ? "" : "disabled",
-      ),
+      btn("retry", "refresh-cw", "重新检查", "", "", s.running && !s.backoff && s.dns && s.provider ? "" : "disabled"),
     ) +
-    row(
-      "Codex 本机连接 · " +
-        (d.ports?.length ? d.ports.join(" · ") : "暂未观察到"),
-      "",
-    ) +
-    (d.old
-      ? row(
-          "原代理 · " + d.old,
-          d.oldListening === false
-            ? "原代理已关闭，请检查其他应用"
-            : "其他应用仍需使用原代理",
-        )
-      : "")
+    row("Codex 本机端口 · " + (s.diagnostics?.ports?.join(" · ") || "暂未观察到"), "")
   );
 }
 function clock(t) {
@@ -434,8 +407,11 @@ function render() {
   );
   const show = page === "home";
   $("footer").hidden = !show;
+  const launch = s.ready && !s.codex && !s.launching;
   const action = s.enabled
-    ? btn("pause", "pause", "暂停守护", "暂停守护", "subtle")
+    ? launch
+      ? btn("launch", "play", "启动 Codex", "启动 Codex", "primary")
+      : btn("pause", "pause", "暂停守护", "暂停守护", "subtle")
     : !s.feeds.length
       ? btn(
           "add",
@@ -456,7 +432,7 @@ function render() {
   html(
     "footer",
     show
-      ? `<div class="group">${btn("goto:feeds", "link-2", "订阅")}${btn("goto:events", "history", "最近记录")}</div>${action}`
+      ? `<div class="group">${btn("goto:feeds", "link-2", "订阅")}${btn("goto:events", "history", "最近记录")}${launch ? btn("pause", "pause", "暂停守护") : ""}</div>${action}`
       : "",
   );
   draw();

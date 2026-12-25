@@ -86,6 +86,48 @@ pub fn watched_apps() -> Option<std::collections::HashMap<u32, &'static str>> {
         Some(apps)
     }
 }
+pub fn codex_path() -> R<PathBuf> {
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录。")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output=Command::new(shell).creation_flags(0x08000000)
+        .args(["-NoLogo","-NoProfile","-NonInteractive","-Command",
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-AppxPackage -Name OpenAI.Codex | Where-Object PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' | Select-Object -First 1 -ExpandProperty InstallLocation"])
+        .output().map_err(|_|"无法查询 Codex 安装位置。")?;
+    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let exe = root.join(r"app\ChatGPT.exe");
+    if output.status.success()
+        && root.is_absolute()
+        && exe.is_file()
+        && root.join(r"app\resources\codex.exe").is_file()
+    {
+        Ok(exe)
+    } else {
+        Err("没找到支持的 Codex 商店版，请检查安装。".into())
+    }
+}
+fn codex_command(exe: PathBuf) -> Command {
+    let mut cmd = Command::new(&exe);
+    let addr = format!("http://{LOCAL}");
+    cmd.current_dir(exe.parent().unwrap())
+        .env("HTTPS_PROXY", &addr)
+        .env("HTTP_PROXY", &addr)
+        .env("ALL_PROXY", &addr)
+        .env("NO_PROXY", "127.0.0.1,localhost,::1");
+    cmd
+}
+pub fn launch_codex(exe: PathBuf) -> R<()> {
+    let apps = watched_apps().ok_or("无法检查 Codex 是否正在运行。")?;
+    if apps
+        .values()
+        .any(|&name| matches!(name, "desktop" | "codex"))
+    {
+        return Err("Codex 已在运行，现有会话不会被重启。".into());
+    }
+    codex_command(exe)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "无法启动 Codex，请检查商店版的安装和权限。".into())
+}
 pub fn saver() -> bool {
     use windows_sys::Win32::System::Power::*;
     let mut status = SYSTEM_POWER_STATUS::default();
@@ -190,19 +232,6 @@ impl Original {
     pub fn owned(&self) -> bool {
         self.enabled == 1 && self.server.as_deref() == Some(LOCAL) && self.pac.is_empty()
     }
-    pub fn mode(&self) -> &'static str {
-        if !self.pac.is_empty() {
-            "pac"
-        } else if self.owned() {
-            "guardian"
-        } else if self.enabled == 0 {
-            "off"
-        } else if self.upstream().is_ok() {
-            "local"
-        } else {
-            "other"
-        }
-    }
     pub fn upstream(&self) -> R<Option<u16>> {
         if !self.pac.is_empty() {
             return Err("Windows 正在用自动配置脚本。Guardian 只能测速，不会改动这项设置。".into());
@@ -242,47 +271,6 @@ impl Original {
         }
         notify();
         Ok(())
-    }
-    pub fn take(&self) -> R<()> {
-        if self.upstream()?.is_some_and(|p| !listening(p)) {
-            return Err("原代理没在运行，暂不切换。请先检查原代理软件。".into());
-        }
-        if Self::read()? != *self {
-            return Err("其他程序刚改了网络设置，请检查后重新开启网络管理。".into());
-        }
-        save(
-            "restore.dat",
-            &crypt(&serde_json::to_vec(self).unwrap(), true)?,
-        )?;
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--watch", &std::process::id().to_string()])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|_| "不能保证退出后换回原来的网络，已取消这次更改。")?;
-        if Self::read()? != *self {
-            return Err("网络设置刚发生变化，已取消切换。".into());
-        }
-        let target = Self {
-            enabled: 1,
-            server: Some(LOCAL.into()),
-            pac: String::new(),
-        };
-        if let Err(e) = target.set() {
-            if Self::read().is_ok_and(|v| v.server == target.server && v.pac.is_empty()) {
-                let _ = self.set();
-            }
-            return Err(e);
-        }
-        match Self::read() {
-            Ok(current) if current == target => Ok(()),
-            Ok(_) => {
-                Err("Windows 没有保持新代理设置。请保留原代理并检查是否有其他程序接管。".into())
-            }
-            Err(e) => {
-                let _ = restore();
-                Err(e)
-            }
-        }
     }
     fn safe_restore(&self, listening: impl FnOnce(u16) -> bool) -> R<(Self, bool)> {
         let stale = self.upstream()?.is_some_and(|port| !listening(port));
@@ -383,10 +371,24 @@ mod tests {
             })
             .unwrap();
         assert!(stale);
-        assert_eq!(safe.mode(), "off");
-        assert_eq!(original.mode(), "local");
+        assert_eq!(safe.enabled, 0);
+        assert_eq!(original.enabled, 1);
         assert!(original.safe_restore(|_| true).unwrap().0 == original);
         assert!(!safe.safe_restore(|_| panic!()).unwrap().1);
+    }
+    #[test]
+    fn launch_only_sets_child_environment() {
+        let prior = std::env::var_os("HTTPS_PROXY");
+        let cmd = codex_command(PathBuf::from(r"C:\app\ChatGPT.exe"));
+        let vars: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+            assert_eq!(vars[name], format!("http://{LOCAL}"));
+        }
+        assert_eq!(vars["NO_PROXY"], "127.0.0.1,localhost,::1");
+        assert_eq!(std::env::var_os("HTTPS_PROXY"), prior);
     }
     #[test]
     fn refuse_loop() {

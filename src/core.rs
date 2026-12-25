@@ -1,4 +1,4 @@
-use crate::{sub::R, win};
+use crate::{provider::Target, sub::R, win};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::{
@@ -12,7 +12,20 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::*, System::JobObjects::*};
 
-const TARGET: &str = "https://chatgpt.com/robots.txt";
+#[derive(Clone, Copy)]
+pub struct Probe {
+    pub ms: u64,
+    pub status: u16,
+}
+
+impl Probe {
+    pub fn backoff(self) -> bool {
+        backoff(self.status)
+    }
+}
+pub fn backoff(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
 pub fn path() -> Option<PathBuf> {
     let local = std::env::current_exe().ok()?.with_file_name("mihomo.exe");
     let configured = std::env::var_os("CNG_MIHOMO_PATH").map(PathBuf::from);
@@ -32,14 +45,22 @@ pub struct Api {
     probe_addr: String,
     entry_addr: String,
 }
-// Only the Codex process rule can send a real request to Guard. Ignore our
-// own test sockets and never pass hosts, payloads or other apps to the UI.
-fn summarize(v: &Value) -> Option<usize> {
+#[derive(Default, Debug, PartialEq)]
+pub struct Traffic {
+    pub busy: usize,
+    pub confirmed: Vec<usize>,
+}
+fn number(v: &Value) -> Option<u16> {
+    v.as_u64()
+        .and_then(|x| x.try_into().ok())
+        .or_else(|| v.as_str()?.parse().ok())
+}
+fn summarize(v: &Value, sources: &Value, target: Option<&Target>) -> Option<Traffic> {
     let rows = v.get("connections")?;
+    let mut traffic = Traffic::default();
     if rows.is_null() {
-        return Some(0);
+        return Some(traffic);
     }
-    let mut count = 0;
     for row in rows.as_array()? {
         let meta = row.get("metadata")?.as_object()?;
         if meta.get("sourceIP").and_then(Value::as_str) == Some("127.0.0.2")
@@ -51,11 +72,42 @@ fn summarize(v: &Value) -> Option<usize> {
         {
             continue;
         }
-        if row["chains"].as_array()?.iter().any(|x| x == "Guard") {
-            count += 1;
+        let chain = row["chains"].as_array()?;
+        if !chain.iter().any(|x| x == "Guard") {
+            continue;
+        }
+        traffic.busy += 1;
+        let Some(t) = target else { continue };
+        let m = &row["metadata"];
+        let Some(port) = number(&m["sourcePort"]) else {
+            continue;
+        };
+        if m["network"] != "tcp"
+            || m["sourceIP"] != "127.0.0.1"
+            || port == 0
+            || !sources
+                .as_array()
+                .is_some_and(|ports| ports.iter().any(|p| p == port))
+            || number(&m["destinationPort"]) != Some(t.port)
+        {
+            continue;
+        }
+        let host = m["host"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| m["destinationIP"].as_str())
+            .unwrap_or_default();
+        if !host.trim_end_matches('.').eq_ignore_ascii_case(&t.host) {
+            continue;
+        }
+        if let Some(id) = chain
+            .iter()
+            .find_map(|x| x.as_str()?.strip_prefix('N')?.parse::<usize>().ok())
+        {
+            traffic.confirmed.push(id);
         }
     }
-    Some(count)
+    Some(traffic)
 }
 impl Api {
     fn get(&self, path: &str) -> reqwest::blocking::RequestBuilder {
@@ -88,7 +140,7 @@ impl Api {
                 .into(),
         )
     }
-    pub fn connections(&self) -> Option<usize> {
+    pub fn connections(&self, sources: &Value, target: Option<&Target>) -> Option<Traffic> {
         let v = self
             .get("/connections")
             .timeout(Duration::from_millis(900))
@@ -98,9 +150,9 @@ impl Api {
             .ok()?
             .json::<Value>()
             .ok()?;
-        summarize(&v)
+        summarize(&v, sources, target)
     }
-    fn delay(&self, id: &str, url: &str, expected: &str) -> Option<u64> {
+    fn delay(&self, id: &str, url: &str) -> Option<Probe> {
         let proxy = reqwest::Proxy::all(&self.probe_addr)
             .ok()?
             .basic_auth(id, &self.key);
@@ -113,7 +165,10 @@ impl Api {
             .ok()?;
         let start = std::time::Instant::now();
         let resp = client.get(url).send().ok()?;
-        (resp.status().as_str() == expected).then(|| (start.elapsed().as_millis() as u64).max(1))
+        Some(Probe {
+            status: resp.status().as_u16(),
+            ms: (start.elapsed().as_millis() as u64).max(1),
+        })
     }
     fn entry_get(&self, url: &str) -> Option<reqwest::blocking::Response> {
         Client::builder()
@@ -128,20 +183,12 @@ impl Api {
             .send()
             .ok()
     }
-    pub fn check_entry(&self, id: &str) -> bool {
-        self.entry_get(TARGET)
-            .is_some_and(|res| res.status().as_u16() == 200)
-            && self.selected().as_deref() == Some(id)
+    pub fn check_entry(&self, id: &str, target: &Target) -> Option<u16> {
+        let status = self.entry_get(&target.url)?.status().as_u16();
+        (self.selected().as_deref() == Some(id)).then_some(status)
     }
-    pub fn probe(&self, id: &str) -> (bool, Option<u64>) {
-        let ms = self.delay(id, TARGET, "200");
-        (
-            ms.is_some()
-                || self
-                    .delay(id, "https://www.gstatic.com/generate_204", "204")
-                    .is_some(),
-            ms,
-        )
+    pub fn probe(&self, id: &str, target: &Target) -> Option<Probe> {
+        self.delay(id, &target.url)
     }
 }
 pub struct Kernel {
@@ -158,15 +205,9 @@ impl Drop for Kernel {
         }
     }
 }
-pub fn config(mut nodes: Vec<Value>, up: Option<u16>, process: &str) -> Value {
+pub fn config(nodes: Vec<Value>, process: &str) -> Value {
     let mut choices: Vec<Value> = nodes.iter().map(|n| n["name"].clone()).collect();
-    let fallback = if let Some(port) = up {
-        nodes.push(json!({"type":"http","name":"Before","server":"127.0.0.1","port":port}));
-        "Before"
-    } else {
-        "DIRECT"
-    };
-    choices.insert(0, json!(fallback));
+    choices.insert(0, json!("REJECT"));
     // Local relays must remain local, even when the caller is Codex. A relay
     // shared by several tools cannot be attributed to Codex by its name alone.
     let rules = [
@@ -174,7 +215,7 @@ pub fn config(mut nodes: Vec<Value>, up: Option<u16>, process: &str) -> Value {
         "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into(),
         "IP-CIDR,::1/128,DIRECT,no-resolve".into(),
         format!("PROCESS-NAME,{process},Guard"),
-        format!("MATCH,{fallback}"),
+        "MATCH,DIRECT".into(),
     ];
     json!({"bind-address":"127.0.0.1","allow-lan":false,"mode":"rule","log-level":"silent","find-process-mode":"always","ipv6":true,
         "profile":{"store-selected":false},"proxies":nodes,
@@ -218,10 +259,7 @@ impl Kernel {
         }
         rules.push(json!("IN-NAME,probe,REJECT"));
         // Use the real mixed listener and the selected groups, not a node ID.
-        // Dedicated loopback sources scope these checks to the test destinations.
-        rules.push(json!(
-            "AND,((SRC-IP-CIDR,127.0.0.2/32),(DOMAIN,chatgpt.com)),Guard"
-        ));
+        rules.push(json!("SRC-IP-CIDR,127.0.0.2/32,Guard"));
         rules.extend(cfg["rules"].as_array().unwrap().iter().cloned());
         cfg["rules"] = json!(rules);
         cfg["listeners"] = json!([{"name":"probe","type":"http","listen":"127.0.0.1","port":probe.local_addr().unwrap().port(),"users":users}]);
@@ -286,17 +324,21 @@ impl Kernel {
     pub fn run(cfg: Value) -> R<Self> {
         Self::start(cfg, win::LOCAL, win::root().join("core"))
     }
-    pub fn validate(cfg: Value, check: usize) -> R<()> {
+    pub fn validate(cfg: Value, check: usize, target: Option<&Target>) -> R<()> {
         let addr = free()?.local_addr().unwrap().to_string();
         let k = Self::start(cfg, &addr, win::root().join("check"))?;
         if check > 0 {
+            let target = target
+                .filter(|t| t.public_dns())
+                .ok_or("无法确认供应商公网地址，保留原来的线路。")?;
             let (tx, rx) = std::sync::mpsc::channel();
             for offset in 0..check.min(6) {
                 let api = k.api.clone();
                 let tx = tx.clone();
+                let target = target.clone();
                 thread::spawn(move || {
                     let id = format!("N{}", offset * check / check.min(6));
-                    let _ = tx.send(api.delay(&id, TARGET, "200").is_some());
+                    let _ = tx.send(api.probe(&id, &target).is_some_and(|p| !p.backoff()));
                 });
             }
             drop(tx);
@@ -314,18 +356,56 @@ mod tests {
     use std::io::Read;
     #[test]
     fn count_only_actual_guard_traffic() {
-        let sample = summarize(&json!({"connections":[
-            {"metadata":{"sourceIP":"127.0.0.2"},"chains":["N1","Guard"]},
-            {"metadata":{"inboundName":"probe"},"chains":["Guard"]},
-            {"metadata":{"inboundUser":"N1"},"chains":["Guard"]},
-            {"metadata":{},"chains":["N0","Guard"]},
-            {"metadata":{},"chains":["DIRECT"]},
-            {"metadata":{},"chains":["Before"]}
-        ]}));
-        assert_eq!(sample, Some(1));
-        assert_eq!(summarize(&json!({})), None);
-        assert_eq!(summarize(&json!({"connections":[{}]})), None);
-        assert_eq!(summarize(&json!({"connections":null})), Some(0));
+        let target = Target {
+            host: "example.org".into(),
+            port: 8443,
+            url: "https://example.org:8443/".into(),
+            inferred: false,
+        };
+        let row = json!({"metadata":{"network":"tcp","sourceIP":"127.0.0.1","sourcePort":"12345","host":"EXAMPLE.org.","destinationPort":8443},"chains":["N4","Guard"]});
+        let inspect = |r: Value| {
+            summarize(&json!({"connections":[r]}), &json!([12345]), Some(&target)).unwrap()
+        };
+        assert_eq!(
+            inspect(row.clone()),
+            Traffic {
+                busy: 1,
+                confirmed: vec![4]
+            }
+        );
+        for (key, value) in [
+            ("sourceIP", json!("127.0.0.2")),
+            ("inboundName", json!("probe")),
+            ("inboundUser", json!("N1")),
+        ] {
+            let mut r = row.clone();
+            r["metadata"][key] = value;
+            assert_eq!(inspect(r), Traffic::default());
+        }
+        for (key, value) in [
+            ("sourcePort", json!(54321)),
+            ("host", json!("other.org")),
+            ("destinationPort", json!(443)),
+            ("network", json!("udp")),
+        ] {
+            let mut r = row.clone();
+            r["metadata"][key] = value;
+            assert_eq!(
+                inspect(r),
+                Traffic {
+                    busy: 1,
+                    confirmed: vec![]
+                }
+            );
+        }
+        let mut r = row;
+        r["chains"] = json!(["DIRECT"]);
+        assert_eq!(inspect(r), Traffic::default());
+        assert_eq!(summarize(&json!({}), &Value::Null, None), None);
+        assert_eq!(
+            summarize(&json!({"connections":null}), &Value::Null, None),
+            Some(Traffic::default())
+        );
     }
     fn mock(tag: &'static str) -> u16 {
         let s = free().unwrap();
@@ -365,24 +445,26 @@ mod tests {
         let address = free().unwrap().local_addr().unwrap().to_string();
         let dir = exe.parent().unwrap().join("route-test");
         for process in [name, "other-test.exe"] {
-            let k = Kernel::start(
-                config(nodes.clone(), Some(mock("original")), process),
-                &address,
-                dir.clone(),
-            )
-            .unwrap();
-            assert!(k
-                .api
-                .delay("N1", "http://routing.invalid/", "200")
-                .is_some());
-            assert!(k
-                .api
-                .delay("N1", "http://routing.invalid/", "204")
-                .is_none());
-            assert!(k
-                .api
-                .delay("N2", "http://routing.invalid/check2", "403")
-                .is_some());
+            let mut cfg = config(nodes.clone(), process);
+            // A hosts entry resolves before routing, so a loopback mapping
+            // would exercise the local-relay rule instead of the process rule.
+            if process != name {
+                cfg["hosts"] = json!({"routing.invalid":"127.0.0.1"});
+            }
+            let k = Kernel::start(cfg, &address, dir.clone()).unwrap();
+            assert_eq!(k.api.selected().as_deref(), Some("REJECT"));
+            assert_eq!(
+                k.api.delay("N1", "http://routing.invalid/").unwrap().status,
+                200
+            );
+            assert_eq!(
+                k.api
+                    .delay("N2", "http://routing.invalid/check2")
+                    .unwrap()
+                    .status,
+                403
+            );
+            let direct = mock("direct");
             for (id, expected) in [("N1", "one"), ("N2", "two")] {
                 k.api.select(id).unwrap();
                 let got = Client::builder()
@@ -390,21 +472,14 @@ mod tests {
                     .timeout(Duration::from_secs(4))
                     .build()
                     .unwrap()
-                    .get("http://routing.invalid/")
+                    .get(format!("http://routing.invalid:{direct}/"))
                     .send()
                     .unwrap()
                     .error_for_status()
                     .unwrap()
                     .text()
                     .unwrap();
-                assert_eq!(
-                    got,
-                    if process == name {
-                        expected
-                    } else {
-                        "original"
-                    }
-                );
+                assert_eq!(got, if process == name { expected } else { "direct" });
             }
         }
     }
@@ -420,7 +495,7 @@ mod tests {
             json!({"name":"N1","type":"http","server":"127.0.0.1","port":mock("second")}),
         ];
         let addr = free().unwrap().local_addr().unwrap().to_string();
-        let cfg = config(nodes, Some(mock("old")), name);
+        let cfg = config(nodes, name);
         assert_eq!(cfg["proxy-groups"].as_array().unwrap().len(), 1);
         let k = Kernel::start(cfg, &addr, exe.parent().unwrap().join("long-test")).unwrap();
         k.api.select("N1").unwrap();
@@ -445,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             k.api
-                .entry_get("http://chatgpt.com/robots.txt")
+                .entry_get("http://routing.invalid/")
                 .unwrap()
                 .text()
                 .unwrap(),
@@ -487,7 +562,25 @@ mod tests {
             stream.read_exact(&mut reply).unwrap();
             assert_eq!(&reply, data);
             if data == b"ping" {
-                assert_eq!(k.api.connections(), Some(1));
+                let target = Target {
+                    host: "stream.invalid".into(),
+                    port: 443,
+                    url: "https://stream.invalid/".into(),
+                    inferred: false,
+                };
+                let apps = std::collections::HashMap::from([(std::process::id(), "codex")]);
+                let diag = crate::diagnostics::snapshot(
+                    Some(&apps),
+                    stream.peer_addr().unwrap().port(),
+                    Some(k.pid()),
+                );
+                assert_eq!(
+                    k.api.connections(&diag["sources"], Some(&target)),
+                    Some(Traffic {
+                        busy: 1,
+                        confirmed: vec![0]
+                    })
+                );
                 k.api.select("N1").unwrap();
                 assert_eq!(get("http://routing.invalid/"), "second");
             }

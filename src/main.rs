@@ -3,6 +3,7 @@ mod core;
 mod diagnostics;
 mod floating;
 mod guard;
+mod provider;
 mod startup;
 mod sub;
 mod win;
@@ -88,7 +89,7 @@ fn main() {
                 .text("show", "显示浮窗")
                 .text("guide", "使用说明")
                 .separator()
-                .text("exit", "换回原网络并退出")
+                .text("exit", "停止专属代理并退出")
                 .build()?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())

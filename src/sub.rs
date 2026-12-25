@@ -331,18 +331,11 @@ pub fn subscription_url(raw: &str) -> R<Url> {
 }
 pub fn fetch(raw: &str, label: String) -> R<Feed> {
     let url = subscription_url(raw)?;
-    let mut builder = reqwest::blocking::Client::builder()
+    let c = reqwest::blocking::Client::builder()
         .no_proxy()
         .user_agent("clash.meta/1.19")
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(18));
-    if let Some(p) = crate::win::previous()?.upstream()? {
-        builder = builder.proxy(
-            reqwest::Proxy::https(format!("http://127.0.0.1:{p}"))
-                .map_err(|_| "原来的代理用不了，请先检查网络设置。")?,
-        )
-    }
-    let c = builder
+        .timeout(Duration::from_secs(18))
         .build()
         .map_err(|_| "无法建立安全连接，请检查 Windows 的日期和时间。")?;
     let response = c.get(url.clone()).send().map_err(|e| {
